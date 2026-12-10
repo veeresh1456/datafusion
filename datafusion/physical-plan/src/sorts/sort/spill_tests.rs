@@ -599,10 +599,12 @@ async fn test_spill_charges_merged_view_batches_by_their_own_bytes() -> Result<(
 /// Every row's view points at one shared buffer, as the views of a
 /// dictionary-encoded Parquet column point at its dictionary. A batch is then
 /// small, but the merge's row-format key copies each row's value, so the sorter
-/// must charge the key's bytes for the merge of its runs to fit.
+/// must charge the key's bytes for the merge of its runs to fit. With 64 runs,
+/// charging only the values' bytes, ~3% short of their encoding, leaves the
+/// merge short by more than its workspace.
 #[tokio::test]
 async fn test_sort_charges_keys_of_views_sharing_a_buffer() -> Result<()> {
-    let (rows, count, buffered) = (16, 16, 8);
+    let (rows, count, buffered) = (16, 128, 64);
     let schema = Arc::new(Schema::new(vec![
         Field::new("s", DataType::Utf8View, false),
         Field::new("i", DataType::Int64, false),
@@ -616,7 +618,8 @@ async fn test_sort_charges_keys_of_views_sharing_a_buffer() -> Result<()> {
             for _ in 0..rows {
                 keys.try_append_view(block, 0, value.len() as u32)?;
             }
-            let ids = (batch * rows..(batch + 1) * rows).map(|i| ((i * 37) % 256) as i64);
+            let ids =
+                (batch * rows..(batch + 1) * rows).map(|i| ((i * 37) % 2048) as i64);
             let columns: Vec<ArrayRef> = vec![
                 Arc::new(keys.finish()),
                 Arc::new(Int64Array::from_iter_values(ids)),
@@ -641,7 +644,9 @@ async fn test_sort_charges_keys_of_views_sharing_a_buffer() -> Result<()> {
         0,
         Arc::clone(&schema),
         ordering.clone(),
-        rows,
+        // Few merged batches, so that what each spill's merge emits fits
+        // beside the merge and is never forced past the pool's limit.
+        256,
         MERGE_BYTES,
         0, // Force per-batch sorting and merging, rather than concatenation.
         SpillCompression::Uncompressed,

@@ -32,8 +32,7 @@ use crate::projection::{ProjectionExec, make_with_child, update_ordering};
 use crate::sorts::IncrementalSortIterator;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
-use crate::spill::spill_manager::{GetSlicedSize, SpillManager};
-use crate::spill::spilled_row_sizes::SpilledRowSizes;
+use crate::spill::spill_manager::SpillManager;
 use crate::spill::{gc_view_arrays, get_record_batch_memory_size};
 use crate::statistics::{ChildStats, StatisticsArgs, with_per_partition_fetch};
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
@@ -45,7 +44,7 @@ use crate::{
     PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream, Statistics,
 };
 
-use arrow::array::{RecordBatch, RecordBatchOptions};
+use arrow::array::{Array, AsArray, RecordBatch, RecordBatchOptions};
 use arrow::compute::{concat_batches, lexsort_to_indices, take_arrays};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::config::SpillCompression;
@@ -1209,21 +1208,49 @@ fn get_reserved_bytes_for_next_record_batch(
 /// `get_sliced_size` counts each view buffer once, but many rows can share
 /// one: a dictionary-encoded Parquet column points every view at its
 /// dictionary, so a batch of a repeated 40 KB value was charged ~90 KB against
-/// a ~10 MB key. A batch with view columns is also sized by the bytes its rows
-/// hold, which falls short of arrow-row's padding of long values by ~3%.
+/// a ~10 MB key. A batch with top-level view columns is therefore charged at
+/// least each view plus its value's row encoding, and each row's key offset.
+/// Views nested in other types, and dictionary keys, whose values arrow-row
+/// also encodes per row, are not covered.
 fn sorted_copy_size(batch: &RecordBatch) -> Result<usize> {
-    let sliced_size = batch.get_sliced_size()?;
-    let has_views = batch.schema_ref().fields().iter().any(|field| {
-        matches!(field.data_type(), DataType::Utf8View | DataType::BinaryView)
-    });
+    let mut sliced_size = 0;
+    let mut row_size = 0;
+    let mut has_views = false;
+    for column in batch.columns() {
+        let column_size = column.to_data().get_slice_memory_size()?;
+        sliced_size += column_size;
+        let views = match column.data_type() {
+            DataType::Utf8View => column.as_string_view().views(),
+            DataType::BinaryView => column.as_binary_view().views(),
+            _ => {
+                row_size += column_size;
+                continue;
+            }
+        };
+        has_views = true;
+        row_size += views
+            .iter()
+            .map(|&view| 16 + row_encoded_len(view as u32 as usize))
+            .sum::<usize>();
+    }
     if !has_views {
         return Ok(sliced_size);
     }
-    let rows = SpilledRowSizes::new(batch);
-    let row_bytes = (0..batch.num_rows())
-        .map(|row| rows.row(row))
-        .sum::<usize>();
-    Ok(sliced_size.max(row_bytes))
+    let key_offsets = batch.num_rows() * size_of::<usize>();
+    Ok(sliced_size.max(row_size + key_offsets))
+}
+
+/// The bytes arrow-row encodes a non-null variable-length value of `len` bytes
+/// in (`non_null_padded_length`, private to arrow-row): blocks of 8 bytes plus
+/// a continuation byte up to 32 bytes, then blocks of 32 bytes plus one.
+/// A null's view normally has length 0, which is charged 1 byte, as arrow-row
+/// encodes a null.
+fn row_encoded_len(len: usize) -> usize {
+    if len <= 32 {
+        1 + len.div_ceil(8) * 9
+    } else {
+        4 + len.div_ceil(32) * 33
+    }
 }
 
 /// Returns whether the sorted copy of an array of `data_type` keeps
