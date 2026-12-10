@@ -9,10 +9,10 @@ use crate::metrics::ExecutionPlanMetricsSet;
 use crate::spill::get_record_batch_memory_size;
 use crate::spill::spill_manager::GetSlicedSize;
 use arrow::array::{
-    ArrayRef, Decimal128Array, DictionaryArray, Int8Array, Int64Array, StringArray,
-    StringViewArray,
+    ArrayRef, Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Int8Array,
+    Int32Array, Int64Array, StringArray, StringViewArray,
 };
-use arrow::compute::{SortOptions, concat_batches};
+use arrow::compute::{SortOptions, cast, concat_batches};
 use arrow::datatypes::{DataType, Field, Int8Type, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::config::{ExecutionOptions, SpillCompression};
@@ -22,8 +22,8 @@ use datafusion_execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion_execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
-use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion_physical_expr::expressions::{CastExpr, Column};
+use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use futures::TryStreamExt;
 use std::fmt::{Display, Formatter};
 use std::sync::{Arc, Mutex};
@@ -523,6 +523,21 @@ async fn check_chunked_string_view_workspace(during_spill: bool) -> Result<()> {
 #[tokio::test]
 async fn test_chunked_string_view_final_sort_can_use_workspace() -> Result<()> {
     check_chunked_string_view_workspace(false).await
+}
+
+async fn wait_until_released(pool: &AdjustablePool, runtime: &RuntimeEnv) {
+    // Buffered readers may finish dropping their state after the owning stream.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool.reserved() != 0
+            || runtime.disk_manager.spilling_progress().active_files_count != 0
+            || runtime.disk_manager.used_disk_space() != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("sort reservations and spill files must be released");
+    assert_eq!(runtime.disk_manager.used_disk_space(), 0);
 }
 
 #[tokio::test]
