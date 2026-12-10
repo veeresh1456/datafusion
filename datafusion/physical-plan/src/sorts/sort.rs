@@ -33,6 +33,7 @@ use crate::sorts::IncrementalSortIterator;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
 use crate::spill::spill_manager::{GetSlicedSize, SpillManager};
+use crate::spill::spilled_row_sizes::SpilledRowSizes;
 use crate::spill::{gc_view_arrays, get_record_batch_memory_size};
 use crate::statistics::{ChildStats, StatisticsArgs, with_per_partition_fetch};
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
@@ -934,7 +935,7 @@ impl ExternalSorter {
                 .as_mut()
                 .map_or(memory_size, |counter| counter.count_batch(run));
             shares_buffers |= retained < memory_size;
-            sizes.push((retained, run.get_sliced_size()?));
+            sizes.push((retained, sorted_copy_size(run)?));
         }
 
         let shared_input_size =
@@ -1173,7 +1174,7 @@ pub(crate) fn get_reserved_bytes_for_record_batch_size(
 /// This will just call `get_reserved_bytes_for_record_batch_size` with the
 /// memory size of the record batch and its sliced size.
 pub(crate) fn get_reserved_bytes_for_record_batch(batch: &RecordBatch) -> Result<usize> {
-    batch.get_sliced_size().map(|sliced_size| {
+    sorted_copy_size(batch).map(|sliced_size| {
         get_reserved_bytes_for_record_batch_size(
             get_record_batch_memory_size(batch),
             sliced_size,
@@ -1195,11 +1196,34 @@ fn get_reserved_bytes_for_next_record_batch(
     let Some(counter) = counter else {
         return get_reserved_bytes_for_record_batch(batch);
     };
-    let sliced_size = batch.get_sliced_size()?;
+    let sliced_size = sorted_copy_size(batch)?;
     Ok(get_reserved_bytes_for_record_batch_size(
         counter.count_batch(batch),
         sliced_size,
     ))
+}
+
+/// The second half of a batch's charge, for its sorted copy and the merge's
+/// row-format key, which copies every row's sort values.
+///
+/// `get_sliced_size` counts each view buffer once, but many rows can share
+/// one: a dictionary-encoded Parquet column points every view at its
+/// dictionary, so a batch of a repeated 40 KB value was charged ~90 KB against
+/// a ~10 MB key. A batch with view columns is also sized by the bytes its rows
+/// hold, which falls short of arrow-row's padding of long values by ~3%.
+fn sorted_copy_size(batch: &RecordBatch) -> Result<usize> {
+    let sliced_size = batch.get_sliced_size()?;
+    let has_views = batch.schema_ref().fields().iter().any(|field| {
+        matches!(field.data_type(), DataType::Utf8View | DataType::BinaryView)
+    });
+    if !has_views {
+        return Ok(sliced_size);
+    }
+    let rows = SpilledRowSizes::new(batch);
+    let row_bytes = (0..batch.num_rows())
+        .map(|row| rows.row(row))
+        .sum::<usize>();
+    Ok(sliced_size.max(row_bytes))
 }
 
 /// Returns whether the sorted copy of an array of `data_type` keeps
