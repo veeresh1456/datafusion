@@ -31,9 +31,9 @@ use crate::metrics::{
 use crate::projection::{ProjectionExec, make_with_child, update_ordering};
 use crate::sorts::IncrementalSortIterator;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
-use crate::spill::get_record_batch_memory_size;
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
 use crate::spill::spill_manager::{GetSlicedSize, SpillManager};
+use crate::spill::{gc_view_arrays, get_record_batch_memory_size};
 use crate::statistics::{ChildStats, StatisticsArgs, with_per_partition_fetch};
 use crate::stream::ReservationStream;
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
@@ -576,7 +576,11 @@ impl ExternalSorter {
         let mut globally_sorted_batches: Vec<RecordBatch> = vec![];
 
         while let Some(batch) = sorted_stream.next().await {
-            let batch = batch?;
+            // A merged batch's view columns point into the whole buffers of
+            // every run it took rows from, which the merge still holds and has
+            // reserved. Compact them before charging: the spill writer
+            // compacts the batch anyway.
+            let batch = gc_view_arrays(&batch?)?;
             // The output is already sorted, so no sorted-copy budget is needed.
             let sorted_size = get_record_batch_memory_size(&batch);
             let spill_workspace = match self.reservation.try_grow(sorted_size) {
