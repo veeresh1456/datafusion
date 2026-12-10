@@ -8133,13 +8133,15 @@ mod tests {
 
     /// The top rows come one from each input batch, and `interleave` would
     /// keep the whole view data buffer of each in the heap's store and in the
-    /// output, which both are charged for. The output must hold at most twice
-    /// the bytes its views use.
+    /// output, which both are charged for. `emit` then slices the k rows into
+    /// several `batch_size` batches, each of which would keep all k rows'
+    /// bytes. Every output batch must hold at most twice the bytes its views
+    /// use.
     #[tokio::test]
     async fn test_topk_output_does_not_pin_input_view_buffers() -> Result<()> {
         use arrow::array::StringViewArray;
 
-        let (rows, count) = (8, 8);
+        let (rows, count, batch_size) = (8, 32, 8);
         let schema = Arc::new(Schema::new(vec![Field::new(
             "s",
             DataType::Utf8View,
@@ -8156,12 +8158,12 @@ mod tests {
             vec![],
             LexOrdering::from([sort_expr]),
             count,
-            count,
+            batch_size,
             Arc::new(RuntimeEnv::default()),
             &ExecutionPlanMetricsSet::new(),
             make_topk_filter(),
         )?;
-        // Batch `b` holds b, b + 8, b + 16, ..., each batch in its own buffer
+        // Batch `b` holds b, b + 32, b + 64, ..., each batch in its own buffer
         for batch in 0..count {
             let keys = StringViewArray::from_iter_values(
                 (0..rows).map(|row| value(batch + row * count)),
@@ -8173,6 +8175,7 @@ mod tests {
         }
 
         let output: Vec<RecordBatch> = topk.emit()?.try_collect().await?;
+        assert_eq!(output.len(), count / batch_size);
         let mut values = vec![];
         for batch in &output {
             let keys = batch.column(0).as_string_view();
