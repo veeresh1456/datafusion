@@ -8,6 +8,7 @@ use super::{
 use crate::metrics::ExecutionPlanMetricsSet;
 use crate::spill::get_record_batch_memory_size;
 use crate::spill::spill_manager::GetSlicedSize;
+use crate::spill::view_buffers_capacity;
 use arrow::array::builder::StringViewBuilder;
 use arrow::array::{
     ArrayRef, Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Int8Array,
@@ -675,9 +676,10 @@ async fn test_sort_charges_keys_of_views_sharing_a_buffer() -> Result<()> {
 }
 
 /// The sort's final merge interleaves rows from several spill files, so each
-/// output batch's view column would keep the whole data buffer of every
-/// read-back batch it took rows from, which a downstream merge charges in
-/// full. Output batches must hold at most twice the bytes their views use.
+/// output batch's view column would keep the whole read-back message of every
+/// spilled batch it took rows from, which a downstream merge charges in full.
+/// Output batches must hold at most twice the bytes their views use, whatever
+/// the merge's fan-in.
 #[tokio::test]
 async fn test_sort_output_does_not_pin_spilled_view_buffers() -> Result<()> {
     use arrow::array::AsArray;
@@ -734,7 +736,15 @@ async fn test_sort_output_does_not_pin_spilled_view_buffers() -> Result<()> {
     let output: Vec<RecordBatch> = stream.try_collect().await?;
     for batch in &output {
         let keys = batch.column(0).as_string_view();
-        let held: usize = keys.data_buffers().iter().map(|buffer| buffer.len()).sum();
+        // Each allocation once, at its capacity, as the memory charge counts it
+        let mut buffers: Vec<_> = keys
+            .data_buffers()
+            .iter()
+            .map(|buffer| (buffer.data_ptr(), buffer.capacity()))
+            .collect();
+        buffers.sort_unstable();
+        buffers.dedup_by_key(|(address, _)| *address);
+        let held: usize = buffers.iter().map(|(_, capacity)| capacity).sum();
         assert!(
             held <= 2 * keys.total_buffer_bytes_used(),
             "an output batch holds {held} bytes of key buffers for {} bytes of keys",

@@ -782,27 +782,54 @@ pub(crate) fn gc_view_arrays(batch: &RecordBatch) -> Result<RecordBatch> {
     gc_arrays_of_columns(batch, |_, _| true, false)
 }
 
-/// Like [`gc_view_arrays`], but only when a top-level view column's data
-/// buffers hold more than twice the bytes its views use, as arrow's
-/// `BatchCoalescer` decides: a batch that pins mostly dead bytes is compacted,
-/// and one that uses most of its buffers is passed on as is. View columns
-/// nested in other types (such as a list of strings) are not checked.
+/// Compacts the top-level view columns of `batch` whose data buffers hold more
+/// than twice the bytes their views use, as arrow's `BatchCoalescer` decides:
+/// a column that pins mostly dead bytes is copied to its used bytes, with no
+/// minimum size, and one that uses most of its buffers is passed on as is. The
+/// buffers are measured as [`get_record_batch_memory_size`] charges them, at
+/// the capacity of each allocation, so a slice of a larger read-back message
+/// counts the whole message. View columns nested in other types (such as a
+/// list of strings) are not checked.
 pub(crate) fn gc_sparse_view_arrays(batch: &RecordBatch) -> Result<RecordBatch> {
-    let pins_dead_bytes = batch.columns().iter().any(|array| {
-        let (buffers, used) = if let Some(array) = array.as_string_view_opt() {
-            (array.data_buffers(), array.total_buffer_bytes_used())
-        } else if let Some(array) = array.as_binary_view_opt() {
-            (array.data_buffers(), array.total_buffer_bytes_used())
-        } else {
-            return false;
+    let mut columns: Option<Vec<ArrayRef>> = None;
+    for (index, array) in batch.columns().iter().enumerate() {
+        let compacted: Option<ArrayRef> = match array.data_type() {
+            DataType::Utf8View => {
+                let array = array.as_string_view();
+                pins_dead_bytes(array).then(|| Arc::new(array.gc()) as ArrayRef)
+            }
+            DataType::BinaryView => {
+                let array = array.as_binary_view();
+                pins_dead_bytes(array).then(|| Arc::new(array.gc()) as ArrayRef)
+            }
+            _ => None,
         };
-        buffers.iter().map(|buffer| buffer.len()).sum::<usize>() > 2 * used
-    });
-    if pins_dead_bytes {
-        gc_view_arrays(batch)
-    } else {
-        Ok(batch.clone())
+        if let Some(compacted) = compacted {
+            columns.get_or_insert_with(|| batch.columns().to_vec())[index] = compacted;
+        }
     }
+    match columns {
+        Some(columns) => Ok(RecordBatch::try_new(batch.schema(), columns)?),
+        None => Ok(batch.clone()),
+    }
+}
+
+fn pins_dead_bytes<T: ByteViewType>(array: &GenericByteViewArray<T>) -> bool {
+    view_buffers_capacity(array) > 2 * array.total_buffer_bytes_used()
+}
+
+/// Returns the bytes the data buffers of `array` hold, each allocation counted
+/// once at its capacity, as [`get_record_batch_memory_size`] counts them.
+fn view_buffers_capacity<T: ByteViewType>(array: &GenericByteViewArray<T>) -> usize {
+    let mut buffers: Vec<_> = array
+        .data_buffers()
+        .iter()
+        .map(|buffer| (buffer.data_ptr().addr(), buffer.capacity()))
+        .collect();
+    // The largest capacity of each address first, which `dedup` keeps
+    buffers.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    buffers.dedup_by_key(|(address, _)| *address);
+    buffers.iter().map(|(_, capacity)| capacity).sum()
 }
 
 /// Like [`gc_view_arrays`], but only compacts `columns`, and also removes the
