@@ -21,6 +21,7 @@ use super::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
     RecordOutput,
 };
+use crate::spill::gc_sparse_view_arrays;
 use crate::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 
 use arrow::array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
@@ -1043,8 +1044,12 @@ impl TopKHeap {
         // At this point `indices` contains indexes within the
         // rows and `input_arrays` contains a reference to the
         // relevant RecordBatch for that index. `interleave_record_batch` pulls
-        // them together into a single new batch
-        let new_batch = interleave_record_batch(&record_batches, &indices)?;
+        // them together into a single new batch. Its view columns would keep
+        // the whole data buffers of every batch a row came from, which the
+        // store and the consumer charge, so those pinning mostly dead bytes
+        // are compacted.
+        let new_batch =
+            gc_sparse_view_arrays(&interleave_record_batch(&record_batches, &indices)?)?;
 
         Ok((Some(new_batch), topk_rows))
     }
@@ -8123,6 +8128,71 @@ mod tests {
             ],
             &results
         );
+        Ok(())
+    }
+
+    /// The top rows come one from each input batch, and `interleave` would
+    /// keep the whole view data buffer of each in the heap's store and in the
+    /// output, which both are charged for. The output must hold at most twice
+    /// the bytes its views use.
+    #[tokio::test]
+    async fn test_topk_output_does_not_pin_input_view_buffers() -> Result<()> {
+        use arrow::array::StringViewArray;
+
+        let (rows, count) = (8, 8);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let value = |v: usize| format!("{v:04}-{}", "x".repeat(195));
+        let sort_expr = PhysicalSortExpr {
+            expr: col("s", schema.as_ref())?,
+            options: SortOptions::default(),
+        };
+        let mut topk = TopK::try_new(
+            0,
+            Arc::clone(&schema),
+            vec![],
+            LexOrdering::from([sort_expr]),
+            count,
+            count,
+            Arc::new(RuntimeEnv::default()),
+            &ExecutionPlanMetricsSet::new(),
+            make_topk_filter(),
+        )?;
+        // Batch `b` holds b, b + 8, b + 16, ..., each batch in its own buffer
+        for batch in 0..count {
+            let keys = StringViewArray::from_iter_values(
+                (0..rows).map(|row| value(batch + row * count)),
+            );
+            topk.insert_batch(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(keys) as ArrayRef],
+            )?)?;
+        }
+
+        let output: Vec<RecordBatch> = topk.emit()?.try_collect().await?;
+        let mut values = vec![];
+        for batch in &output {
+            let keys = batch.column(0).as_string_view();
+            // Each allocation once, at its capacity, as the memory charge counts it
+            let mut buffers: Vec<_> = keys
+                .data_buffers()
+                .iter()
+                .map(|buffer| (buffer.data_ptr(), buffer.capacity()))
+                .collect();
+            buffers.sort_unstable();
+            buffers.dedup_by_key(|(address, _)| *address);
+            let held: usize = buffers.iter().map(|(_, capacity)| capacity).sum();
+            assert!(
+                held <= 2 * keys.total_buffer_bytes_used(),
+                "an output batch holds {held} bytes of buffers for {} bytes of keys",
+                keys.total_buffer_bytes_used()
+            );
+            values.extend(keys.iter().flatten().map(str::to_string));
+        }
+        assert_eq!(values, (0..count).map(value).collect::<Vec<_>>());
         Ok(())
     }
 }

@@ -46,6 +46,7 @@ use std::task::{Context, Poll};
 
 use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use crate::sorts::sort::sort_batch;
+use crate::spill::gc_sparse_view_arrays;
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::stream::EmptyRecordBatchStream;
 use crate::{
@@ -794,6 +795,10 @@ impl PartialSortStream {
         } else {
             self.sort_multiple_prefixes(&completed)?
         };
+        // `take`, `interleave` and slices keep the input's whole view data
+        // buffers, which the consumer charges: compact the view columns that
+        // pin mostly dead bytes.
+        let result = gc_sparse_view_arrays(&result)?;
 
         if let Some(remaining_fetch) = self.fetch {
             self.fetch = Some(remaining_fetch - result.num_rows());
@@ -1712,6 +1717,65 @@ mod tests {
         }
 
         assert_eq!(task_ctx.runtime_env().memory_pool.reserved(), 0,);
+        Ok(())
+    }
+
+    /// One prefix spans several input batches, each with its own view data
+    /// buffer. Sorting it by its suffix with `take` would keep every whole
+    /// buffer in the output, which the consumer is charged for. The output
+    /// must hold at most twice the bytes its views use.
+    #[tokio::test]
+    async fn test_partial_sort_output_does_not_pin_input_view_buffers() -> Result<()> {
+        let (rows, count) = (8, 4);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("s", DataType::Utf8View, false),
+        ]));
+        let value = |v: usize| format!("{v:04}-{}", "x".repeat(195));
+        // All rows share the prefix a = 0, so they form one prefix group, and
+        // `s` descends within each batch
+        let batches = (0..count)
+            .map(|batch| {
+                let ids = (0..rows).map(|row| (count - batch) * rows - row - 1);
+                let columns: Vec<ArrayRef> = vec![
+                    Arc::new(Int64Array::from(vec![0; rows])),
+                    Arc::new(StringViewArray::from_iter_values(ids.map(value))),
+                ];
+                RecordBatch::try_new(Arc::clone(&schema), columns)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let partial_sort_exec = Arc::new(PartialSortExec::new(
+            [
+                PhysicalSortExpr::new_default(col("a", &schema)?),
+                PhysicalSortExpr::new_default(col("s", &schema)?),
+            ]
+            .into(),
+            input,
+            1,
+        ));
+        let output = collect(partial_sort_exec, Arc::new(TaskContext::default())).await?;
+
+        let mut values = vec![];
+        for batch in &output {
+            let keys = batch.column(1).as_string_view();
+            // Each allocation once, at its capacity, as the memory charge counts it
+            let mut buffers: Vec<_> = keys
+                .data_buffers()
+                .iter()
+                .map(|buffer| (buffer.data_ptr(), buffer.capacity()))
+                .collect();
+            buffers.sort_unstable();
+            buffers.dedup_by_key(|(address, _)| *address);
+            let held: usize = buffers.iter().map(|(_, capacity)| capacity).sum();
+            assert!(
+                held <= 2 * keys.total_buffer_bytes_used(),
+                "an output batch holds {held} bytes of buffers for {} bytes of keys",
+                keys.total_buffer_bytes_used()
+            );
+            values.extend(keys.iter().flatten().map(str::to_string));
+        }
+        assert_eq!(values, (0..rows * count).map(value).collect::<Vec<_>>());
         Ok(())
     }
 }
