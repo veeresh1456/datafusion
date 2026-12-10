@@ -33,7 +33,7 @@ use crate::sorts::IncrementalSortIterator;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
 use crate::spill::spill_manager::SpillManager;
-use crate::spill::{gc_view_arrays, get_record_batch_memory_size};
+use crate::spill::{gc_sparse_view_arrays, gc_view_arrays, get_record_batch_memory_size};
 use crate::statistics::{ChildStats, StatisticsArgs, with_per_partition_fetch};
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 use crate::topk::TopK;
@@ -411,6 +411,18 @@ impl ExternalSorter {
     /// 2. A combined streaming merge incorporating both in-memory
     ///    batches and data from spill files on disk.
     async fn sort(&mut self) -> Result<SendableRecordBatchStream> {
+        let stream = self.sorted_stream().await?;
+        // A merged batch's view columns keep the whole data buffers of every
+        // run its rows came from, and a downstream merge charges them all.
+        // Compact the batches that pin mostly dead bytes, as the spill path
+        // does before it charges a batch.
+        let schema = stream.schema();
+        let stream = stream.map(|batch| gc_sparse_view_arrays(&batch?));
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+
+    /// The sorted output of [`Self::sort`], before compaction.
+    async fn sorted_stream(&mut self) -> Result<SendableRecordBatchStream> {
         if self.spilled_before() {
             // Sort `in_mem_batches` and spill it first. If there are many
             // `in_mem_batches` and the memory limit is almost reached, merging

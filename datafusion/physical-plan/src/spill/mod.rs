@@ -782,6 +782,29 @@ pub(crate) fn gc_view_arrays(batch: &RecordBatch) -> Result<RecordBatch> {
     gc_arrays_of_columns(batch, |_, _| true, false)
 }
 
+/// Like [`gc_view_arrays`], but only when a top-level view column's data
+/// buffers hold more than twice the bytes its views use, as arrow's
+/// `BatchCoalescer` decides: a batch that pins mostly dead bytes is compacted,
+/// and one that uses most of its buffers is passed on as is. View columns
+/// nested in other types (such as a list of strings) are not checked.
+pub(crate) fn gc_sparse_view_arrays(batch: &RecordBatch) -> Result<RecordBatch> {
+    let pins_dead_bytes = batch.columns().iter().any(|array| {
+        let (buffers, used) = if let Some(array) = array.as_string_view_opt() {
+            (array.data_buffers(), array.total_buffer_bytes_used())
+        } else if let Some(array) = array.as_binary_view_opt() {
+            (array.data_buffers(), array.total_buffer_bytes_used())
+        } else {
+            return false;
+        };
+        buffers.iter().map(|buffer| buffer.len()).sum::<usize>() > 2 * used
+    });
+    if pins_dead_bytes {
+        gc_view_arrays(batch)
+    } else {
+        Ok(batch.clone())
+    }
+}
+
 /// Like [`gc_view_arrays`], but only compacts `columns`, and also removes the
 /// dictionary values that no key of theirs references.
 ///

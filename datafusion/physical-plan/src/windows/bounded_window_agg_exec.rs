@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 
 use super::utils::create_schema;
 use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
-use crate::spill::gc_view_arrays;
+use crate::spill::gc_sparse_view_arrays;
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::stream::EmptyRecordBatchStream;
 use crate::windows::{
@@ -31,7 +31,7 @@ use crate::{
 
 use arrow::compute::take_record_batch;
 use arrow::{
-    array::{Array, ArrayRef, AsArray, RecordBatchOptions, UInt32Array, UInt32Builder},
+    array::{Array, ArrayRef, RecordBatchOptions, UInt32Array, UInt32Builder},
     compute::{concat, concat_batches, sort_to_indices, take_arrays},
     datatypes::SchemaRef,
     record_batch::RecordBatch,
@@ -1174,24 +1174,9 @@ impl SortedSearch {
 /// and `concat` carries those buffers forward, so without compaction they
 /// grow with the input. Compacting only once a column's buffers hold more
 /// dead bytes than live ones copies each byte O(1) times, so total copying
-/// stays within the input size. View columns nested in other types (such as
-/// a list of strings) are not covered.
+/// stays within the input size.
 fn compact_kept(batch: &RecordBatch) -> Result<RecordBatch> {
-    let pins_dead_bytes = batch.columns().iter().any(|array| {
-        let (buffers, used) = if let Some(array) = array.as_string_view_opt() {
-            (array.data_buffers(), array.total_buffer_bytes_used())
-        } else if let Some(array) = array.as_binary_view_opt() {
-            (array.data_buffers(), array.total_buffer_bytes_used())
-        } else {
-            return false;
-        };
-        buffers.iter().map(|buffer| buffer.len()).sum::<usize>() > 2 * used
-    });
-    if pins_dead_bytes {
-        gc_view_arrays(batch)
-    } else {
-        Ok(batch.clone())
-    }
+    gc_sparse_view_arrays(batch)
 }
 
 /// Calculates partition by expression results for each window expression
