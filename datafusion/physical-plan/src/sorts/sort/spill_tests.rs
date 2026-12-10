@@ -8,10 +8,12 @@ use super::{
 use crate::metrics::ExecutionPlanMetricsSet;
 use crate::spill::get_record_batch_memory_size;
 use crate::spill::spill_manager::GetSlicedSize;
+use arrow::array::builder::StringViewBuilder;
 use arrow::array::{
     ArrayRef, Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Int8Array,
     Int64Array, StringArray, StringViewArray,
 };
+use arrow::buffer::Buffer;
 use arrow::compute::{SortOptions, concat_batches};
 use arrow::datatypes::{DataType, Field, Int8Type, Schema};
 use arrow::record_batch::RecordBatch;
@@ -594,6 +596,78 @@ async fn test_spill_charges_merged_view_batches_by_their_own_bytes() -> Result<(
     Ok(())
 }
 
+/// Every row's view points at one shared buffer, as the views of a
+/// dictionary-encoded Parquet column point at its dictionary. A batch is then
+/// small, but the merge's row-format key copies each row's value, so the sorter
+/// must charge the key's bytes for the merge of its runs to fit. With 64 runs,
+/// charging only the values' bytes, ~3% short of their encoding, leaves the
+/// merge short by more than its workspace.
+#[tokio::test]
+async fn test_sort_charges_keys_of_views_sharing_a_buffer() -> Result<()> {
+    let (rows, count, buffered) = (16, 128, 64);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8View, false),
+        Field::new("i", DataType::Int64, false),
+    ]));
+    let value = "x".repeat(4000);
+    let dictionary = Buffer::from_vec(value.clone().into_bytes());
+    let batches = (0..count)
+        .map(|batch| {
+            let mut keys = StringViewBuilder::with_capacity(rows);
+            let block = keys.append_block(dictionary.clone());
+            for _ in 0..rows {
+                keys.try_append_view(block, 0, value.len() as u32)?;
+            }
+            let ids =
+                (batch * rows..(batch + 1) * rows).map(|i| ((i * 37) % 2048) as i64);
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(keys.finish()),
+                Arc::new(Int64Array::from_iter_values(ids)),
+            ];
+            Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ordering: LexOrdering = [
+        PhysicalSortExpr::new_default(Arc::new(Column::new("s", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("i", 1))),
+    ]
+    .into();
+    // Room for `buffered` batches as they are charged, so each spill merges
+    // that many runs.
+    let batch_bytes = get_reserved_bytes_for_record_batch(&batches[0])?;
+    let capacity = MERGE_BYTES + buffered * batch_bytes + batch_bytes / 2;
+    let pool = AdjustablePool::new(capacity);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        ordering.clone(),
+        // Few merged batches, so that what each spill's merge emits fits
+        // beside the merge and is never forced past the pool's limit.
+        256,
+        MERGE_BYTES,
+        0, // Force per-batch sorting and merging, rather than concatenation.
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    assert!(sorter.spill_count() > 0);
+
+    let stream = sorter.sort().await?;
+    drop(sorter);
+    let output: Vec<RecordBatch> = stream.try_collect().await?;
+    let actual = concat_batches(&schema, &output)?;
+    let expected = sort_batch(&concat_batches(&schema, &batches)?, &ordering, None)?;
+    assert_eq!(actual, expected);
+    assert_released(&pool, &runtime).await;
+    Ok(())
+}
+
 /// Prepared runs retain their workspace loans until merging starts. The loans
 /// they return as the merge takes their batches cover the merge's batches, and
 /// the cursors take nothing more, since the key column is part of each batch.
@@ -849,7 +923,6 @@ async fn check_merge_keeps_run_batches_reserved(
     assert_eq!(runtime.memory_pool.reserved(), 0);
     Ok(())
 }
-
 
 #[tokio::test]
 async fn test_single_batch_spill_preserves_workspace_after_limit_decreases() -> Result<()>
