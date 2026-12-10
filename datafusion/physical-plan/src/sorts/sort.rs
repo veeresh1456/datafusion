@@ -46,7 +46,7 @@ use crate::{
 
 use arrow::array::{Array, AsArray, RecordBatch, RecordBatchOptions};
 use arrow::compute::{concat_batches, lexsort_to_indices, take_arrays};
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::config::SpillCompression;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::{
@@ -65,6 +65,7 @@ use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+use datafusion_physical_expr::utils::collect_columns;
 
 use futures::{Stream, StreamExt, TryStreamExt};
 use log::{debug, trace};
@@ -259,6 +260,9 @@ struct ExternalSorter {
     /// the data will be concatenated and sorted in place rather than
     /// sort/merged.
     sort_in_place_threshold_bytes: usize,
+    /// The view columns whose values the merge's row-format key copies (see
+    /// [`row_key_view_columns`]).
+    row_key_views: Vec<usize>,
 
     // ========================================================================
     // STATE BUFFERS:
@@ -354,6 +358,7 @@ impl ExternalSorter {
             .iter()
             .any(|field| sorted_copy_keeps_buffers(field.data_type())))
         .then(RecordBatchMemoryCounter::new);
+        let row_key_views = row_key_view_columns(&schema, &expr)?;
 
         Ok(Self {
             schema,
@@ -371,6 +376,7 @@ impl ExternalSorter {
             batch_size,
             sort_spill_reservation_bytes,
             sort_in_place_threshold_bytes,
+            row_key_views,
             sort_concurrency: Arc::new(OnceLock::new()),
         })
     }
@@ -725,7 +731,10 @@ impl ExternalSorter {
             let batch = concat_batches(&self.schema, &self.in_mem_batches)?;
             self.in_mem_batches.clear();
             self.reservation
-                .try_resize(get_reserved_bytes_for_record_batch(&batch)?)
+                .try_resize(get_reserved_bytes_for_keyed_batch(
+                    &batch,
+                    &self.row_key_views,
+                )?)
                 .map_err(Self::err_with_oom_context)?;
             let reservation = self.reservation.take();
             let sorted_stream = self.sort_batch_stream(batch, reservation, None)?;
@@ -874,8 +883,11 @@ impl ExternalSorter {
         };
 
         for batch in batches {
-            let bytes =
-                get_reserved_bytes_for_next_record_batch(&batch, counter.as_mut())?;
+            let bytes = get_reserved_bytes_for_next_record_batch(
+                &batch,
+                counter.as_mut(),
+                &self.row_key_views,
+            )?;
             if !group.is_empty() && group_bytes.saturating_add(bytes) > target {
                 flush(&mut group, &mut runs, &self.schema)?;
                 group_bytes = 0;
@@ -889,7 +901,13 @@ impl ExternalSorter {
         let mut counter = self.new_buffered_batches_counter();
         let total: usize = runs
             .iter()
-            .map(|run| get_reserved_bytes_for_next_record_batch(run, counter.as_mut()))
+            .map(|run| {
+                get_reserved_bytes_for_next_record_batch(
+                    run,
+                    counter.as_mut(),
+                    &self.row_key_views,
+                )
+            })
             .sum::<Result<usize>>()?;
         self.reservation
             .try_resize(total)
@@ -934,7 +952,7 @@ impl ExternalSorter {
                 .as_mut()
                 .map_or(memory_size, |counter| counter.count_batch(run));
             shares_buffers |= retained < memory_size;
-            sizes.push((retained, sorted_copy_size(run)?));
+            sizes.push((retained, sorted_copy_size(run, &self.row_key_views)?));
         }
 
         let shared_input_size =
@@ -1005,7 +1023,8 @@ impl ExternalSorter {
         shared_input: Option<Arc<MemoryReservation>>,
     ) -> Result<impl Future<Output = Result<SendableRecordBatchStream>> + Send + use<>>
     {
-        let reserved_bytes = get_reserved_bytes_for_record_batch(&batch)?;
+        let reserved_bytes =
+            get_reserved_bytes_for_keyed_batch(&batch, &self.row_key_views)?;
         match &shared_input {
             None => assert_eq_or_internal_err!(reserved_bytes, reservation.size()),
             // `shared_input` covers every buffer of every run's input
@@ -1095,6 +1114,7 @@ impl ExternalSorter {
         let size = get_reserved_bytes_for_next_record_batch(
             input,
             self.in_mem_batches_counter.as_mut(),
+            &self.row_key_views,
         )?;
 
         match self.reservation.try_grow(size) {
@@ -1110,6 +1130,7 @@ impl ExternalSorter {
                 let size = get_reserved_bytes_for_next_record_batch(
                     input,
                     self.in_mem_batches_counter.as_mut(),
+                    &self.row_key_views,
                 )?;
                 self.reservation
                     .try_grow(size)
@@ -1169,11 +1190,21 @@ pub(crate) fn get_reserved_bytes_for_record_batch_size(
     record_batch_size + sliced_size
 }
 
-/// Estimate how much memory is needed to sort a `RecordBatch`.
-/// This will just call `get_reserved_bytes_for_record_batch_size` with the
-/// memory size of the record batch and its sliced size.
+/// Estimate how much memory is needed to sort a `RecordBatch` whose sort
+/// columns no row-format key copies: its memory size and its sliced size.
+#[cfg(test)]
 pub(crate) fn get_reserved_bytes_for_record_batch(batch: &RecordBatch) -> Result<usize> {
-    sorted_copy_size(batch).map(|sliced_size| {
+    get_reserved_bytes_for_keyed_batch(batch, &[])
+}
+
+/// Estimate how much memory is needed to sort a `RecordBatch`: its memory size,
+/// plus its sliced size or, if larger, the row-format key of the view columns
+/// `row_key_views` (see [`sorted_copy_size`]).
+fn get_reserved_bytes_for_keyed_batch(
+    batch: &RecordBatch,
+    row_key_views: &[usize],
+) -> Result<usize> {
+    sorted_copy_size(batch, row_key_views).map(|sliced_size| {
         get_reserved_bytes_for_record_batch_size(
             get_record_batch_memory_size(batch),
             sliced_size,
@@ -1184,18 +1215,19 @@ pub(crate) fn get_reserved_bytes_for_record_batch(batch: &RecordBatch) -> Result
 /// Estimate how much memory is needed to sort `batch` when it is buffered with
 /// the batches `counter` has already counted.
 ///
-/// Like [`get_reserved_bytes_for_record_batch`], but only counts the buffers of
+/// Like [`get_reserved_bytes_for_keyed_batch`], but only counts the buffers of
 /// `batch` that `counter` has not seen. Buffered batches can share buffers, for
 /// example zero-copy slices of one larger batch, and a shared buffer only needs
 /// to be reserved once. Without a `counter`, every buffer of `batch` is counted.
 fn get_reserved_bytes_for_next_record_batch(
     batch: &RecordBatch,
     counter: Option<&mut RecordBatchMemoryCounter>,
+    row_key_views: &[usize],
 ) -> Result<usize> {
     let Some(counter) = counter else {
-        return get_reserved_bytes_for_record_batch(batch);
+        return get_reserved_bytes_for_keyed_batch(batch, row_key_views);
     };
-    let sliced_size = sorted_copy_size(batch)?;
+    let sliced_size = sorted_copy_size(batch, row_key_views)?;
     Ok(get_reserved_bytes_for_record_batch_size(
         counter.count_batch(batch),
         sliced_size,
@@ -1203,41 +1235,79 @@ fn get_reserved_bytes_for_next_record_batch(
 }
 
 /// The second half of a batch's charge, for its sorted copy and the merge's
-/// row-format key, which copies every row's sort values.
+/// row-format key, which copies the sort values of every row.
 ///
 /// `get_sliced_size` counts each view buffer once, but many rows can share
 /// one: a dictionary-encoded Parquet column points every view at its
 /// dictionary, so a batch of a repeated 40 KB value was charged ~90 KB against
-/// a ~10 MB key. A batch with top-level view columns is therefore charged at
-/// least each view plus its value's row encoding, and each row's key offset.
-/// Views nested in other types, and dictionary keys, whose values arrow-row
-/// also encodes per row, are not covered.
-fn sorted_copy_size(batch: &RecordBatch) -> Result<usize> {
+/// a ~10 MB key. A batch is therefore charged at least each view of the
+/// columns `row_key_views` plus its value's row encoding, and each row's key
+/// offset. Views nested in other types, and dictionary keys, whose values
+/// arrow-row also encodes per row, are not covered.
+fn sorted_copy_size(batch: &RecordBatch, row_key_views: &[usize]) -> Result<usize> {
     let mut sliced_size = 0;
     let mut row_size = 0;
-    let mut has_views = false;
-    for column in batch.columns() {
+    for (index, column) in batch.columns().iter().enumerate() {
         let column_size = column.to_data().get_slice_memory_size()?;
         sliced_size += column_size;
         let views = match column.data_type() {
-            DataType::Utf8View => column.as_string_view().views(),
-            DataType::BinaryView => column.as_binary_view().views(),
+            DataType::Utf8View if row_key_views.contains(&index) => {
+                column.as_string_view().views()
+            }
+            DataType::BinaryView if row_key_views.contains(&index) => {
+                column.as_binary_view().views()
+            }
             _ => {
                 row_size += column_size;
                 continue;
             }
         };
-        has_views = true;
         row_size += views
             .iter()
             .map(|&view| 16 + row_encoded_len(view as u32 as usize))
             .sum::<usize>();
     }
-    if !has_views {
+    if row_key_views.is_empty() {
         return Ok(sliced_size);
     }
     let key_offsets = batch.num_rows() * size_of::<usize>();
     Ok(sliced_size.max(row_size + key_offsets))
+}
+
+/// Returns the view columns of `schema` that the sort expressions `expr`
+/// read, whose values the merge's row-format key copies. Empty if the merge
+/// compares a single sort expression's own values instead (a primitive, or a
+/// string or binary type other than `BinaryView`), as `StreamingMergeBuilder`
+/// chooses its cursor.
+fn row_key_view_columns(schema: &Schema, expr: &LexOrdering) -> Result<Vec<usize>> {
+    if let [only] = &expr[..] {
+        let data_type = only.expr.data_type(schema)?;
+        if data_type.is_primitive()
+            || matches!(
+                data_type,
+                DataType::Utf8
+                    | DataType::Utf8View
+                    | DataType::LargeUtf8
+                    | DataType::Binary
+                    | DataType::LargeBinary
+            )
+        {
+            return Ok(vec![]);
+        }
+    }
+    let mut columns: Vec<usize> = expr
+        .iter()
+        .flat_map(|sort| collect_columns(&sort.expr))
+        .map(|column| column.index())
+        .filter(|&index| {
+            schema.fields().get(index).is_some_and(|field| {
+                matches!(field.data_type(), DataType::Utf8View | DataType::BinaryView)
+            })
+        })
+        .collect();
+    columns.sort_unstable();
+    columns.dedup();
+    Ok(columns)
 }
 
 /// The bytes arrow-row encodes a non-null variable-length value of `len` bytes

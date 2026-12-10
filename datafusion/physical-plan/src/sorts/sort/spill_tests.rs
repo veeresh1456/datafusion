@@ -632,27 +632,33 @@ async fn test_sort_charges_keys_of_views_sharing_a_buffer() -> Result<()> {
         PhysicalSortExpr::new_default(Arc::new(Column::new("i", 1))),
     ]
     .into();
-    // Room for `buffered` batches as they are charged, so each spill merges
-    // that many runs.
-    let batch_bytes = get_reserved_bytes_for_record_batch(&batches[0])?;
+    let new_sorter = |runtime: &Arc<RuntimeEnv>| {
+        ExternalSorter::new(
+            0,
+            Arc::clone(&schema),
+            ordering.clone(),
+            // Few merged batches, so that what each spill's merge emits fits
+            // beside the merge and is never forced past the pool's limit.
+            256,
+            MERGE_BYTES,
+            0, // Force per-batch sorting and merging, rather than concatenation.
+            SpillCompression::Uncompressed,
+            &ExecutionPlanMetricsSet::new(),
+            Arc::clone(runtime),
+        )
+    };
+    // What the sorter charges a batch, measured without a limit. Room for
+    // `buffered` batches, so each spill merges that many runs.
+    let mut unbounded = new_sorter(&RuntimeEnvBuilder::new().build_arc()?)?;
+    unbounded.insert_batch(batches[0].clone()).await?;
+    let batch_bytes = unbounded.used();
+    drop(unbounded);
     let capacity = MERGE_BYTES + buffered * batch_bytes + batch_bytes / 2;
     let pool = AdjustablePool::new(capacity);
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
         .build_arc()?;
-    let mut sorter = ExternalSorter::new(
-        0,
-        Arc::clone(&schema),
-        ordering.clone(),
-        // Few merged batches, so that what each spill's merge emits fits
-        // beside the merge and is never forced past the pool's limit.
-        256,
-        MERGE_BYTES,
-        0, // Force per-batch sorting and merging, rather than concatenation.
-        SpillCompression::Uncompressed,
-        &ExecutionPlanMetricsSet::new(),
-        Arc::clone(&runtime),
-    )?;
+    let mut sorter = new_sorter(&runtime)?;
     for batch in &batches {
         sorter.insert_batch(batch.clone()).await?;
     }
