@@ -674,6 +674,80 @@ async fn test_sort_charges_keys_of_views_sharing_a_buffer() -> Result<()> {
     Ok(())
 }
 
+/// The sort's final merge interleaves rows from several spill files, so each
+/// output batch's view column would keep the whole data buffer of every
+/// read-back batch it took rows from, which a downstream merge charges in
+/// full. Output batches must hold at most twice the bytes their views use.
+#[tokio::test]
+async fn test_sort_output_does_not_pin_spilled_view_buffers() -> Result<()> {
+    use arrow::array::AsArray;
+
+    let (rows, count, buffered) = (16, 32, 8);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8View, false),
+        Field::new("i", DataType::Int64, false),
+    ]));
+    // The keys are a permutation of the row ids, so every spill file holds
+    // keys from the whole range and each output batch draws from all of them.
+    let batches = (0..count)
+        .map(|batch| {
+            let ids = batch * rows..(batch + 1) * rows;
+            let keys: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+                ids.clone()
+                    .map(|i| format!("{:04}-{}", (i * 37) % 512, "x".repeat(195))),
+            ));
+            let ids: ArrayRef =
+                Arc::new(Int64Array::from_iter_values(ids.map(|i| i as i64)));
+            RecordBatch::try_new(Arc::clone(&schema), vec![keys, ids])
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let ordering: LexOrdering = [
+        PhysicalSortExpr::new_default(Arc::new(Column::new("s", 0))),
+        PhysicalSortExpr::new_default(Arc::new(Column::new("i", 1))),
+    ]
+    .into();
+    // Room for `buffered` batches, so the sort spills `count / buffered` files.
+    let batch_bytes = get_reserved_bytes_for_record_batch(&batches[0])?;
+    let capacity = MERGE_BYTES + buffered * batch_bytes + batch_bytes / 2;
+    let pool = AdjustablePool::new(capacity);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        ordering.clone(),
+        rows,
+        MERGE_BYTES,
+        0, // Force per-batch sorting and merging, rather than concatenation.
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        Arc::clone(&runtime),
+    )?;
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    assert!(sorter.spill_count() > 2);
+
+    let stream = sorter.sort().await?;
+    drop(sorter);
+    let output: Vec<RecordBatch> = stream.try_collect().await?;
+    for batch in &output {
+        let keys = batch.column(0).as_string_view();
+        let held: usize = keys.data_buffers().iter().map(|buffer| buffer.len()).sum();
+        assert!(
+            held <= 2 * keys.total_buffer_bytes_used(),
+            "an output batch holds {held} bytes of key buffers for {} bytes of keys",
+            keys.total_buffer_bytes_used()
+        );
+    }
+    let actual = concat_batches(&schema, &output)?;
+    let expected = sort_batch(&concat_batches(&schema, &batches)?, &ordering, None)?;
+    assert_eq!(actual, expected);
+    assert_released(&pool, &runtime).await;
+    Ok(())
+}
+
 /// Prepared runs retain their workspace loans until merging starts. The loans
 /// they return as the merge takes their batches cover the merge's batches, and
 /// the cursors take nothing more, since the key column is part of each batch.
