@@ -30,7 +30,7 @@ use crate::{
 
 use arrow::compute::take_record_batch;
 use arrow::{
-    array::{Array, ArrayRef, RecordBatchOptions, UInt32Array, UInt32Builder},
+    array::{Array, ArrayRef, AsArray, RecordBatchOptions, UInt32Array, UInt32Builder},
     compute::{concat, concat_batches, sort_to_indices, take_arrays},
     datatypes::SchemaRef,
     record_batch::RecordBatch,
@@ -852,9 +852,10 @@ impl PartitionSearcher for LinearSearch {
         }
         // Reorder the batch with a single `take` so that each partition's
         // rows become contiguous, then hand each partition a zero-copy slice
-        // of the result. The slices share the gathered batch's buffers;
-        // `PartitionBatchState::extend` copies out of them the next time the
-        // partition receives rows.
+        // of the result. The slices share the gathered batch's buffers.
+        // `PartitionBatchState::extend` copies their values the next time the
+        // partition receives rows, except that view columns keep pointing into
+        // the data buffers until `compact_kept` compacts them.
         let gathered = take_record_batch(record_batch, &UInt32Array::from(permutation))?;
         Ok(keys
             .into_iter()
@@ -1159,6 +1160,7 @@ impl SortedSearch {
         })
     }
 }
+
 
 /// Calculates partition by expression results for each window expression
 /// on `record_batch`.
@@ -3198,6 +3200,85 @@ mod tests {
         // The whole batch belongs to one partition, so its columns are reused
         // rather than gathered into a new batch.
         assert!(Arc::ptr_eq(result[0].1.column(0), single.column(0)));
+        Ok(())
+    }
+
+    /// `lag` keeps the last rows of its partition: a slice that pins the view
+    /// data buffers of every batch it came from, and that each new batch is
+    /// concatenated onto. Unless the kept rows are compacted, the partition's
+    /// state grows with the input.
+    #[tokio::test]
+    async fn test_kept_partition_rows_do_not_pin_view_buffers() -> Result<()> {
+        use super::BoundedWindowAggStream;
+        use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet};
+        use crate::spill::get_record_batch_memory_size;
+        use arrow::array::{ArrayRef, AsArray, Int64Array, StringViewArray};
+        use arrow::datatypes::Int64Type;
+        use datafusion_functions_window::lead_lag::lag_udwf;
+
+        let (rows, count) = (8, 100);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8View, false),
+            Field::new("i", DataType::Int64, false),
+        ]));
+        // Sorted by `s`, with 1 KB values. Each batch owns its data buffer.
+        let batches = (0..count)
+            .map(|batch| {
+                let ids = batch * rows..(batch + 1) * rows;
+                let keys: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+                    ids.clone().map(|i| format!("{i:05}-{}", "x".repeat(994))),
+                ));
+                let ids: ArrayRef =
+                    Arc::new(Int64Array::from_iter_values(ids.map(|i| i as i64)));
+                RecordBatch::try_new(Arc::clone(&schema), vec![keys, ids])
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let batch_bytes = get_record_batch_memory_size(&batches[0]);
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let lag = create_window_expr(
+            &WindowFunctionDefinition::WindowUDF(lag_udwf()),
+            "lag".to_string(),
+            &[col("i", &schema)?],
+            &[],
+            &[PhysicalSortExpr::new_default(col("s", &schema)?)],
+            Arc::new(WindowFrame::new(Some(false))),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let exec = BoundedWindowAggExec::try_new(
+            vec![lag],
+            input,
+            InputOrderMode::Sorted,
+            true,
+        )?;
+        // Built directly rather than by `execute` to inspect the kept state.
+        let mut stream = BoundedWindowAggStream::new(
+            exec.schema(),
+            exec.window_expr().to_vec(),
+            exec.input().execute(0, Arc::new(TaskContext::default()))?,
+            BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+            exec.get_search_algo()?,
+            0,
+            None,
+        )?;
+
+        let mut lags = vec![];
+        while let Some(batch) = stream.next().await {
+            lags.extend(batch?.column(2).as_primitive::<Int64Type>().iter());
+            for state in stream.partition_buffers.values() {
+                let kept = get_record_batch_memory_size(&state.record_batch);
+                assert!(
+                    kept <= 3 * batch_bytes,
+                    "kept rows hold {kept} bytes, one input batch {batch_bytes}"
+                );
+            }
+        }
+        let expected = (0..(rows * count) as i64)
+            .map(|i| (i > 0).then_some(i - 1))
+            .collect::<Vec<_>>();
+        assert_eq!(lags, expected);
         Ok(())
     }
 }
