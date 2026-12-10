@@ -8,7 +8,6 @@ use super::{
 use crate::metrics::ExecutionPlanMetricsSet;
 use crate::spill::get_record_batch_memory_size;
 use crate::spill::spill_manager::GetSlicedSize;
-use crate::spill::view_buffers_capacity;
 use arrow::array::builder::StringViewBuilder;
 use arrow::array::{
     ArrayRef, Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Int8Array,
