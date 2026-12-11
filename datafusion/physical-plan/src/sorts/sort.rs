@@ -36,7 +36,7 @@ use crate::spill::in_progress_spill_file::InProgressSpillFile;
 use crate::spill::spill_manager::SpillManager;
 use crate::spill::{
     gc_sparse_view_arrays, gc_view_arrays, get_record_batch_memory_size,
-    try_grow_to_make_progress,
+    try_grow_to_make_progress, try_resize_to_make_progress,
 };
 use crate::statistics::{ChildStats, StatisticsArgs, with_per_partition_fetch};
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
@@ -806,12 +806,14 @@ impl ExternalSorter {
             // Concatenate memory batches together and sort
             let batch = concat_batches(&self.schema, &self.in_mem_batches)?;
             self.in_mem_batches.clear();
-            self.reservation
-                .try_resize(get_reserved_bytes_for_keyed_batch(
-                    &batch,
-                    &self.row_key_views,
-                )?)
-                .map_err(Self::err_with_oom_context)?;
+            // Sorting cannot spill, so a pool keeping memory from consumers
+            // that can spill must not fail it while memory is free.
+            try_resize_to_make_progress(
+                &self.runtime.memory_pool,
+                &self.reservation,
+                get_reserved_bytes_for_keyed_batch(&batch, &self.row_key_views)?,
+            )
+            .map_err(Self::err_with_oom_context)?;
             let reservation = self.reservation.take();
             let sorted_stream = self.sort_batch_stream(batch, reservation, None)?;
             return Ok(self.observe_if_output(sorted_stream, is_output_stream));
@@ -985,8 +987,8 @@ impl ExternalSorter {
                 )
             })
             .sum::<Result<usize>>()?;
-        self.reservation
-            .try_resize(total)
+        // Sorting cannot spill: see the concatenation in `in_mem_sort_stream`.
+        try_resize_to_make_progress(&self.runtime.memory_pool, &self.reservation, total)
             .map_err(Self::err_with_oom_context)?;
 
         Ok(runs)
@@ -1112,6 +1114,7 @@ impl ExternalSorter {
         let expressions = self.expr.clone();
         let batch_size = self.batch_size;
         let merge_pool = Arc::clone(&self.merge_pool);
+        let pool = Arc::clone(&self.runtime.memory_pool);
         let elapsed_compute = self.metrics.baseline.elapsed_compute().clone();
 
         Ok(async move {
@@ -1140,9 +1143,13 @@ impl ExternalSorter {
                 reservation.size().saturating_sub(total_sorted_size);
             let mut workspace =
                 merge_pool.borrow(total_sorted_size.saturating_sub(reservation.size()));
-            reservation
-                .try_resize(total_sorted_size + cursor_allowance - workspace.size())
-                .map_err(Self::err_with_oom_context)?;
+            // Sorting cannot spill: see the concatenation in `in_mem_sort_stream`.
+            try_resize_to_make_progress(
+                &pool,
+                &reservation,
+                total_sorted_size + cursor_allowance - workspace.size(),
+            )
+            .map_err(Self::err_with_oom_context)?;
 
             // Each batch stays reserved until its consumer takes it, which then
             // reserves the batch itself. Return borrowed workspace first so the

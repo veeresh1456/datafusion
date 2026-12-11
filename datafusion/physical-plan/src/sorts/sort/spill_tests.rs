@@ -1973,3 +1973,99 @@ async fn test_sort_holding_nothing_takes_its_batch_past_a_spill_line(
     assert_eq!(concat_batches(&schema, &output)?, expected);
     Ok(())
 }
+
+/// The ways a final in-memory sort can need more memory than it reserved for
+/// its input.
+#[derive(Clone, Copy, Debug)]
+enum FinalSortGrowth {
+    /// Concatenating batches whose columns alias one array copies it per column.
+    Concatenation,
+    /// The same, when buffered batches are coalesced into one run.
+    CoalescedRun,
+    /// Every chunk of a sorted run keeps the run's long-string buffers.
+    ChunkedViews,
+}
+
+/// A sort that never spilled cannot spill its final sort. When the pool
+/// refuses consumers that can spill past a line, and has memory left, the final sort must still get the memory it grows into and return
+/// every row sorted.
+#[rstest::rstest]
+#[case::concatenation(FinalSortGrowth::Concatenation)]
+#[case::coalesced_run(FinalSortGrowth::CoalescedRun)]
+#[case::chunked_views(FinalSortGrowth::ChunkedViews)]
+#[tokio::test]
+async fn test_final_sort_grows_past_a_spill_line(
+    #[case] growth: FinalSortGrowth,
+) -> Result<()> {
+    let options = ExecutionOptions::default();
+    let (batches, ordering) = match growth {
+        FinalSortGrowth::Concatenation | FinalSortGrowth::CoalescedRun => {
+            aliased_batches()?
+        }
+        FinalSortGrowth::ChunkedViews => {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "key",
+                DataType::Utf8View,
+                false,
+            )]));
+            let rows = 4096;
+            let batches = (0..2)
+                .map(|batch| {
+                    let values: ArrayRef =
+                        Arc::new(StringViewArray::from_iter_values((0..rows).rev().map(
+                            |i| format!("row-{:08}-{}", batch * rows + i, "x".repeat(87)),
+                        )));
+                    RecordBatch::try_new(Arc::clone(&schema), vec![values])
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let ordering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
+                "key", 0,
+            )))]
+            .into();
+            (batches, ordering)
+        }
+    };
+    let schema = batches[0].schema();
+    let input_bytes = batches
+        .iter()
+        .map(get_reserved_bytes_for_record_batch)
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .sum::<usize>();
+    let (batch_size, in_place_threshold) = match growth {
+        FinalSortGrowth::Concatenation => (64, usize::MAX),
+        // Not below the threshold, so the batches are coalesced, not concatenated.
+        FinalSortGrowth::CoalescedRun => (64, input_bytes),
+        FinalSortGrowth::ChunkedViews => {
+            assert!(input_bytes > options.sort_in_place_threshold_bytes);
+            (1024, options.sort_in_place_threshold_bytes)
+        }
+    };
+    let pool = SpillLinePool::new(64 * 1024 * 1024);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    let mut sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        ordering.clone(),
+        batch_size,
+        MERGE_BYTES,
+        in_place_threshold,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        runtime,
+    )?;
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    assert!(!sorter.spilled_before());
+    // The sorter's own input now holds the pool past the line.
+    pool.set_line(0);
+    let stream = sorter.sort().await?;
+    drop(sorter);
+    let output: Vec<RecordBatch> = stream.try_collect().await?;
+    let expected = sort_batch(&concat_batches(&schema, &batches)?, &ordering, None)?;
+    assert_eq!(concat_batches(&schema, &output)?, expected);
+    Ok(())
+}

@@ -1092,6 +1092,21 @@ pub(crate) fn try_grow_to_make_progress(
     Ok(())
 }
 
+/// Resizes `reservation` to `capacity`, growing it as
+/// [`try_grow_to_make_progress`] does.
+pub(crate) fn try_resize_to_make_progress(
+    pool: &Arc<dyn MemoryPool>,
+    reservation: &MemoryReservation,
+    capacity: usize,
+) -> Result<()> {
+    match capacity.checked_sub(reservation.size()) {
+        Some(additional) if additional > 0 => {
+            try_grow_to_make_progress(pool, reservation, additional)
+        }
+        _ => reservation.try_resize(capacity),
+    }
+}
+
 #[cfg(test)]
 fn data_buffers_size(array: &StringViewArray) -> usize {
     array.data_buffers().iter().map(|b| b.len()).sum()
