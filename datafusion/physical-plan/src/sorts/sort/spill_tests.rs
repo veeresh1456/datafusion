@@ -10,7 +10,7 @@ use crate::ExecutionPlan;
 use crate::metrics::ExecutionPlanMetricsSet;
 use crate::spill::get_record_batch_memory_size;
 use crate::spill::spill_manager::GetSlicedSize;
-use crate::test::TestMemoryExec;
+use crate::test::{SpillLinePool, TestMemoryExec};
 use arrow::array::builder::StringViewBuilder;
 use arrow::array::{
     ArrayRef, Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Int8Array,
@@ -1915,4 +1915,61 @@ fn headroom_sort_exec(
             .with_runtime(runtime),
     );
     Ok((sort, context, total_rows))
+}
+
+/// Under a pool that refuses consumers that can spill past a line, a sorter
+/// holding nothing to spill is refused its next batch with memory free: before any batch (`first_batch`), or after it spilled the batch it
+/// held (`after_spill`). It must take the batch, spill it at the next refusal,
+/// and return every row sorted.
+#[rstest::rstest]
+#[case::first_batch(true)]
+#[case::after_spill(false)]
+#[tokio::test]
+async fn test_sort_holding_nothing_takes_its_batch_past_a_spill_line(
+    #[case] line_before_first_batch: bool,
+) -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
+    let (count, rows) = (8, 1024);
+    let batches = (0..count)
+        .map(|batch| {
+            let keys = (0..rows).map(|row| ((batch * rows + row) * 7919) % 8191);
+            let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(keys));
+            Ok(RecordBatch::try_new(Arc::clone(&schema), vec![keys])?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ordering: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
+        "key", 0,
+    )))]
+    .into();
+    let pool = SpillLinePool::new(16 * 1024 * 1024);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+        .build_arc()?;
+    // The merge workspace is far below the limit, so only the line refuses.
+    let mut sorter = ExternalSorter::new(
+        0,
+        Arc::clone(&schema),
+        ordering.clone(),
+        rows as usize,
+        MERGE_BYTES,
+        0,
+        SpillCompression::Uncompressed,
+        &ExecutionPlanMetricsSet::new(),
+        runtime,
+    )?;
+    if line_before_first_batch {
+        pool.set_line(0);
+    }
+    for batch in &batches {
+        sorter.insert_batch(batch.clone()).await?;
+        // The merge workspace holds the pool past the line from now on.
+        pool.set_line(0);
+    }
+    assert!(sorter.spilled_before());
+    let stream = sorter.sort().await?;
+    drop(sorter);
+    let output: Vec<RecordBatch> = stream.try_collect().await?;
+    let expected = sort_batch(&concat_batches(&schema, &batches)?, &ordering, None)?;
+    assert_eq!(concat_batches(&schema, &output)?, expected);
+    Ok(())
 }
