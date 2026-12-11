@@ -631,7 +631,11 @@ impl WindowAggStream {
                             self.batches.push(batch);
                             continue;
                         }
-                        Err(e) => Err(e),
+                        Err(e) => {
+                            // Refused, the stream ends: it reads no more input.
+                            self.finished = true;
+                            Err(e)
+                        }
                     }
                 }
                 Some(Err(e)) => Err(e),
@@ -646,10 +650,10 @@ impl WindowAggStream {
                     // reservation.
                     self.batches.clear();
                     self.reservation.free();
+                    self.finished = true;
                     let Some(result) = result? else {
                         return Poll::Ready(None);
                     };
-                    self.finished = true;
                     // Empty record batches should not be emitted.
                     // They need to be treated as  [`Option<RecordBatch>`]es and handled separately
                     debug_assert!(result.num_rows() > 0);
@@ -774,18 +778,25 @@ mod tests {
             .build_arc()?;
         let context = Arc::new(TaskContext::default().with_runtime(runtime));
 
-        let output = collect(window.execute(0, context)?).await;
+        let mut stream = window.execute(0, context)?;
         if !fits {
-            let err = output.expect_err("the buffered input exceeds the pool");
+            let err = stream
+                .next()
+                .await
+                .expect("the stream must end with an error")
+                .expect_err("the buffered input exceeds the pool");
             assert!(
                 matches!(err, DataFusionError::ResourcesExhausted(_)),
                 "{err}"
             );
             assert!(err.to_string().contains("WindowAggStream[0]"), "{err}");
+            // Refused, the stream ends rather than read more input.
+            assert!(stream.next().await.is_none());
             return Ok(());
         }
         let n = (batches * rows) as i64;
-        let sums = output?
+        let sums = collect(stream)
+            .await?
             .iter()
             .flat_map(|batch| {
                 batch
