@@ -810,11 +810,7 @@ impl FinalHashAggregateStream {
         let metrics = ClusteredAggregateTableMetrics::from_hash_table(&hash_table);
         drop(hash_table);
         self.reservation.try_resize(0)?;
-        spill_context.into_replay_stream(
-            &self.baseline_metrics,
-            metrics,
-            self.reservation.new_empty(),
-        )
+        spill_context.into_replay_stream(&self.baseline_metrics, metrics)
     }
 
     /// Emit final aggregate value batches:

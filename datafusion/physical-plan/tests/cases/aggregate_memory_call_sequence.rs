@@ -11,8 +11,8 @@
 //!
 //! Each test runs one single-partition `AggregateExec` under a
 //! [`RecordingPool`] and snapshots every pool call in order, then the query
-//! outcome. The merge and replay of a spill reuse the stream's consumer, so
-//! every call carries the stream's name. Limits were chosen by experiment so
+//! outcome. The merge and replay of a spill share their own consumer, which
+//! cannot spill, named after the stream. Limits were chosen by experiment so
 //! that each test really takes its path, which the test also asserts through
 //! metrics or the output batch sizes.
 //!
@@ -494,7 +494,7 @@ fn clustered_partial_input_long_run() -> Vec<Vec<(i64, i64)>> {
 // ---------------------------------------------------------------------------
 
 /// Final and Single: two spills, then the merge and the replay stream run as
-/// siblings of the stream's reservation (same consumer name).
+/// siblings on the replay's own consumer, which cannot spill.
 #[tokio::test]
 async fn spills_twice_then_replays() -> Result<()> {
     let _bound = hide_byte_counts().bind_to_scope();
@@ -518,34 +518,36 @@ async fn spills_twice_then_replays() -> Result<()> {
     FinalHashAggregateStream[0] try_grow [bytes] -> refused
     FinalHashAggregateStream[0] shrink [bytes]
     FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes] -> refused
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
+    FinalHashAggregateReplay[0] register can_spill=false
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes] -> refused
+    FinalHashAggregateReplay[0] shrink [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] shrink [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] shrink [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] shrink [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] shrink [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] shrink [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] shrink [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] try_grow [bytes]
+    FinalHashAggregateReplay[0] shrink [bytes]
+    FinalHashAggregateReplay[0] shrink [bytes]
+    FinalHashAggregateReplay[0] shrink [bytes]
+    FinalHashAggregateReplay[0] shrink [bytes]
+    FinalHashAggregateReplay[0] unregister
     FinalHashAggregateStream[0] unregister
     => Ok(768 rows in 7 batches)
     ");
@@ -783,26 +785,28 @@ async fn clustered_spills_then_replays() -> Result<()> {
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
-    ClusteredFinalAggregateStream[0] try_grow [bytes]
-    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
-    ClusteredFinalAggregateStream[0] try_grow [bytes]
-    ClusteredFinalAggregateStream[0] try_grow [bytes]
-    ClusteredFinalAggregateStream[0] shrink [bytes]
-    ClusteredFinalAggregateStream[0] try_grow [bytes]
-    ClusteredFinalAggregateStream[0] try_grow [bytes]
-    ClusteredFinalAggregateStream[0] shrink [bytes]
-    ClusteredFinalAggregateStream[0] try_grow [bytes]
-    ClusteredFinalAggregateStream[0] try_grow [bytes]
-    ClusteredFinalAggregateStream[0] shrink [bytes]
-    ClusteredFinalAggregateStream[0] try_grow [bytes]
-    ClusteredFinalAggregateStream[0] try_grow [bytes]
-    ClusteredFinalAggregateStream[0] shrink [bytes]
-    ClusteredFinalAggregateStream[0] try_grow [bytes]
-    ClusteredFinalAggregateStream[0] try_grow [bytes]
-    ClusteredFinalAggregateStream[0] shrink [bytes]
-    ClusteredFinalAggregateStream[0] shrink [bytes]
-    ClusteredFinalAggregateStream[0] shrink [bytes]
-    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateReplay[0] register can_spill=false
+    ClusteredFinalAggregateReplay[0] try_grow [bytes]
+    ClusteredFinalAggregateReplay[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateReplay[0] try_grow [bytes]
+    ClusteredFinalAggregateReplay[0] try_grow [bytes]
+    ClusteredFinalAggregateReplay[0] shrink [bytes]
+    ClusteredFinalAggregateReplay[0] try_grow [bytes]
+    ClusteredFinalAggregateReplay[0] try_grow [bytes]
+    ClusteredFinalAggregateReplay[0] shrink [bytes]
+    ClusteredFinalAggregateReplay[0] try_grow [bytes]
+    ClusteredFinalAggregateReplay[0] try_grow [bytes]
+    ClusteredFinalAggregateReplay[0] shrink [bytes]
+    ClusteredFinalAggregateReplay[0] try_grow [bytes]
+    ClusteredFinalAggregateReplay[0] try_grow [bytes]
+    ClusteredFinalAggregateReplay[0] shrink [bytes]
+    ClusteredFinalAggregateReplay[0] try_grow [bytes]
+    ClusteredFinalAggregateReplay[0] try_grow [bytes]
+    ClusteredFinalAggregateReplay[0] shrink [bytes]
+    ClusteredFinalAggregateReplay[0] shrink [bytes]
+    ClusteredFinalAggregateReplay[0] shrink [bytes]
+    ClusteredFinalAggregateReplay[0] shrink [bytes]
+    ClusteredFinalAggregateReplay[0] unregister
     ClusteredFinalAggregateStream[0] unregister
     => Ok(832 rows in 5 batches)
     ");

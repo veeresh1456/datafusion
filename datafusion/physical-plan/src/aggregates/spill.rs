@@ -10,7 +10,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion_execution::memory_pool::MemoryConsumer;
 use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
@@ -282,7 +282,6 @@ impl AggregateSpill {
         self,
         baseline_metrics: &BaselineMetrics,
         metrics: ClusteredAggregateTableMetrics,
-        reservation: MemoryReservation,
     ) -> Result<SendableRecordBatchStream> {
         let Self {
             replay_agg,
@@ -293,13 +292,18 @@ impl AggregateSpill {
             spill_manager,
             spills,
             min_spill_batch_rows,
-            label: _,
+            label,
         } = self;
 
         let spill_schema = Arc::clone(spill_manager.schema());
-        // The merge and replay table are two components of the same aggregate
-        // operator. Keep them under one consumer registration so a fair memory
-        // pool does not divide this operator's quota between its own phases.
+        // Neither the merge nor the replay table can spill: the merge must seat
+        // its runs, and the table holds each group until it completes. So they
+        // reserve on a consumer that cannot spill, as a sort's final merge does,
+        // and a pool that refuses consumers that can spill before it is full
+        // does not fail the replay while memory is free.
+        let name = label.strip_suffix("Spill").unwrap_or(label);
+        let reservation = MemoryConsumer::new(format!("{name}Replay[{partition}]"))
+            .register(context.memory_pool());
         let merge_reservation = reservation.new_empty();
         let merged = StreamingMergeBuilder::new()
             .with_schema(spill_schema)

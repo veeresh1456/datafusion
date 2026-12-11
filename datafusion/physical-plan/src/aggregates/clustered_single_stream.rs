@@ -523,11 +523,8 @@ impl ClusteredSingleAggregateStream {
                 let metrics = table.metrics();
                 drop(table);
                 match self.reservation.try_resize(0) {
-                    Ok(()) => (*spill_context).into_replay_stream(
-                        &self.baseline_metrics,
-                        metrics,
-                        self.reservation.new_empty(),
-                    ),
+                    Ok(()) => (*spill_context)
+                        .into_replay_stream(&self.baseline_metrics, metrics),
                     Err(e) => Err(e),
                 }
             }

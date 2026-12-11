@@ -397,11 +397,8 @@ impl Aggregating {
             drop(hash_table);
             reservation.try_resize(0)?;
             // The outer ObservedStream counts output; replay only shares compute time.
-            let stream = spill_context.into_replay_stream(
-                &context.baseline_metrics.intermediate(),
-                metrics,
-                reservation.new_empty(),
-            )?;
+            let stream = spill_context
+                .into_replay_stream(&context.baseline_metrics.intermediate(), metrics)?;
             return Ok(Some(ExecutionStage::MergingSpills(stream)));
         }
 
