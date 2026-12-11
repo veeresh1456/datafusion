@@ -555,3 +555,87 @@ macro_rules! assert_join_metrics {
 }
 #[cfg(test)]
 pub(crate) use assert_join_metrics;
+
+/// A memory pool with a spill line below its limit, as a pool that keeps the
+/// memory above the line for consumers that cannot spill. It refuses a
+/// consumer that can spill once the reserved bytes plus its ask pass the line,
+/// even if that consumer holds nothing, and refuses any consumer past the
+/// limit. Tests move the line to put other consumers past it.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct SpillLinePool {
+    pool: datafusion_execution::memory_pool::GreedyMemoryPool,
+    line: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl SpillLinePool {
+    /// A pool of `limit` bytes with no line.
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            pool: datafusion_execution::memory_pool::GreedyMemoryPool::new(limit),
+            line: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        })
+    }
+
+    pub(crate) fn set_line(&self, line: usize) {
+        self.line.store(line, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl fmt::Display for SpillLinePool {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "SpillLinePool({})", self.pool)
+    }
+}
+
+#[cfg(test)]
+impl datafusion_execution::memory_pool::MemoryPool for SpillLinePool {
+    fn name(&self) -> &str {
+        "SpillLinePool"
+    }
+
+    fn grow(
+        &self,
+        reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) {
+        self.pool.grow(reservation, additional)
+    }
+
+    fn shrink(
+        &self,
+        reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        shrink: usize,
+    ) {
+        self.pool.shrink(reservation, shrink)
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) -> Result<()> {
+        let line = self.line.load(std::sync::atomic::Ordering::Relaxed);
+        if reservation.consumer().can_spill()
+            && self.pool.reserved().saturating_add(additional) > line
+        {
+            return Err(datafusion_common::DataFusionError::ResourcesExhausted(
+                format!(
+                    "{} refused {additional} bytes past the spill line",
+                    reservation.consumer().name()
+                ),
+            ));
+        }
+        self.pool.try_grow(reservation, additional)
+    }
+
+    fn reserved(&self) -> usize {
+        self.pool.reserved()
+    }
+
+    fn memory_limit(&self) -> datafusion_execution::memory_pool::MemoryLimit {
+        self.pool.memory_limit()
+    }
+}

@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+//! Grouped aggregate streams under a pool that refuses consumers that can
+//! spill once other consumers hold the pool past a line, while it has memory
+//! left (see [`SpillLinePool`]).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, AsArray, Int64Array};
+use arrow::datatypes::Int64Type;
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
+use datafusion_common::Result;
+use datafusion_execution::TaskContext;
+use datafusion_execution::config::SessionConfig;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool};
+use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+use datafusion_functions_aggregate::sum::sum_udaf;
+use datafusion_physical_expr::PhysicalSortExpr;
+use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+use datafusion_physical_expr::expressions::col;
+use datafusion_physical_expr_common::sort_expr::LexOrdering;
+use futures::channel::mpsc;
+use futures::{FutureExt, StreamExt};
+
+use super::hash_stream::FinalHashAggregateStream;
+use super::{AggregateExec, AggregateInputMode, AggregateMode, PhysicalGroupBy};
+use crate::ExecutionPlan;
+use crate::common::collect;
+use crate::stream::RecordBatchStreamAdapter;
+use crate::test::{SpillLinePool, TestMemoryExec};
+
+/// `SUM(v) GROUP BY a, b` in `mode` over four batches of 64 rows, one `a` per
+/// batch, each `(a, b)` once with `v = 1`. With `sorted`, the input is
+/// declared sorted by `a`, so the groups are partially clustered. Stages
+/// after the first read partial states `(a, b, sum)`.
+fn sum_by_a_b(mode: AggregateMode, sorted: bool) -> Result<AggregateExec> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let group_by = PhysicalGroupBy::new_single(vec![
+        (col("a", &schema)?, "a".to_string()),
+        (col("b", &schema)?, "b".to_string()),
+    ]);
+    let aggregates = vec![Arc::new(
+        AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+            .schema(Arc::clone(&schema))
+            .alias("s")
+            .build()?,
+    )];
+    let (input_schema, group_by) = match mode.input_mode() {
+        AggregateInputMode::Raw => (Arc::clone(&schema), group_by),
+        AggregateInputMode::Partial => {
+            let empty =
+                TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
+            let partial = AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by.clone(),
+                aggregates.clone(),
+                vec![None],
+                empty,
+                Arc::clone(&schema),
+            )?;
+            (partial.schema(), group_by.as_final())
+        }
+    };
+    let batches = (0..4)
+        .map(|a| {
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(vec![a; 64])),
+                Arc::new(Int64Array::from_iter_values(0..64)),
+                // `v`, or the state of `SUM(v)`, which is the sum itself.
+                Arc::new(Int64Array::from(vec![1; 64])),
+            ];
+            Ok(RecordBatch::try_new(Arc::clone(&input_schema), columns)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut input = TestMemoryExec::try_new(&[batches], Arc::clone(&input_schema), None)?;
+    if sorted {
+        input = input.try_with_sort_information(vec![
+            LexOrdering::new([PhysicalSortExpr::new_default(col("a", &input_schema)?)])
+                .unwrap(),
+        ])?;
+    }
+    AggregateExec::try_new(
+        mode,
+        group_by,
+        aggregates,
+        vec![None],
+        Arc::new(TestMemoryExec::update_cache(&Arc::new(input))),
+        schema,
+    )
+}
+
+fn context(pool: Arc<dyn MemoryPool>) -> Result<Arc<TaskContext>> {
+    Ok(Arc::new(
+        TaskContext::default()
+            .with_session_config(
+                SessionConfig::new()
+                    .set_bool("datafusion.execution.enable_migration_aggregate", true),
+            )
+            .with_runtime(
+                RuntimeEnvBuilder::new()
+                    .with_memory_pool(pool)
+                    .build_arc()?,
+            ),
+    ))
+}
+
+/// A final aggregate that spilled replays its runs through a merge and a table
+/// that cannot spill. When other consumers hold the pool past its line while it
+/// has memory left, the replay must still get memory and return every group.
+#[tokio::test]
+async fn test_aggregate_spill_replay_past_a_spill_line() -> Result<()> {
+    let plan = sum_by_a_b(AggregateMode::Final, false)?;
+    let input_schema = plan.input().schema();
+    let pool = SpillLinePool::new(64 * 1024 * 1024);
+    let shared: Arc<dyn MemoryPool> = Arc::clone(&pool) as _;
+    let task = context(Arc::clone(&shared))?;
+    let (sender, receiver) = mpsc::unbounded();
+    let input = Box::pin(RecordBatchStreamAdapter::new(
+        Arc::clone(&input_schema),
+        receiver,
+    ));
+    let mut stream =
+        FinalHashAggregateStream::new_with_input(&plan, &task, 0, input)?.into_stream();
+    let other = MemoryConsumer::new("other").register(&shared);
+    // Batch `k` holds the states of `(k % 4, 0..64)`, so every group is in two
+    // batches and replay must add them up.
+    for k in 0..8_i64 {
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![k % 4; 64])),
+            Arc::new(Int64Array::from_iter_values(0..64)),
+            Arc::new(Int64Array::from(vec![1; 64])),
+        ];
+        let batch = RecordBatch::try_new(Arc::clone(&input_schema), columns)?;
+        sender.unbounded_send(Ok(batch)).unwrap();
+        // A channel input returns Pending once drained, so each poll
+        // aggregates exactly the batch just sent.
+        assert!(stream.next().now_or_never().is_none());
+        if k == 0 {
+            // From the second batch on, another consumer holds the pool past
+            // the line: every batch spills, and replay merges eight runs.
+            other.grow(1024);
+            pool.set_line(0);
+        }
+    }
+    sender.close_channel();
+    let output = collect(stream).await?;
+    let mut groups = BTreeMap::new();
+    for batch in &output {
+        let a = batch.column(0).as_primitive::<Int64Type>();
+        let b = batch.column(1).as_primitive::<Int64Type>();
+        let s = batch.column(2).as_primitive::<Int64Type>();
+        for row in 0..batch.num_rows() {
+            let group = (a.value(row), b.value(row));
+            assert!(
+                groups.insert(group, s.value(row)).is_none(),
+                "{group:?} twice"
+            );
+        }
+    }
+    let expected = (0..4)
+        .flat_map(|a| (0..64).map(move |b| ((a, b), 2)))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(groups, expected);
+    Ok(())
+}

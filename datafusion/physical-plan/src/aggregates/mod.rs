@@ -215,6 +215,8 @@ mod partial_reduce_stream;
 mod single_stream;
 mod skip_partial;
 mod spill;
+#[cfg(test)]
+mod spill_line_tests;
 mod topk;
 
 /// Hard-coded seed for aggregations to ensure hash values differ from `RepartitionExec`, avoiding collisions.
