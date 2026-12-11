@@ -1785,6 +1785,92 @@ async fn test_final_spilled_merge_keeps_to_its_share_while_siblings_read_input()
     Ok(())
 }
 
+/// The share is checked at each pass, not fixed when the merge starts. A
+/// partition starts its final merge over 14 runs while one sibling of 16 still
+/// reads its input; the other 14 have finished. If the sibling keeps reading,
+/// passes seat runs only up to the 1/16 share and rewrite rows. If it finishes
+/// before the first pass, that pass seats every run and rewrites nothing.
+#[rstest::rstest]
+#[case::sibling_reading(false)]
+#[case::sibling_finished(true)]
+#[tokio::test]
+async fn test_final_spilled_merge_widens_once_siblings_finish_reading(
+    #[case] sibling_finishes: bool,
+) -> Result<()> {
+    const PARTITIONS: usize = 16;
+    const ROWS: usize = 256;
+    let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
+    let keys = |first: usize, rows: usize| -> Result<RecordBatch> {
+        let keys = (first..first + rows).map(|row| ((row * 2654435761) % 1000003) as i64);
+        Ok(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(keys))],
+        )?)
+    };
+    let batch_bytes = ROWS * size_of::<i64>();
+    let run_bytes =
+        2 * get_reserved_bytes_for_record_batch_size(batch_bytes, batch_bytes);
+    let pool_bytes = 80 * run_bytes;
+    let workspace = 2 * run_bytes;
+    let batches_per_run = (pool_bytes - workspace) / (2 * batch_bytes);
+    let input = (0..14 * batches_per_run)
+        .map(|batch| keys(batch * ROWS, ROWS))
+        .collect::<Result<Vec<_>>>()?;
+    let total_rows = input.len() * ROWS;
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_bytes)))
+        .build_arc()?;
+    let ordering: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
+        "key", 0,
+    )))]
+    .into();
+    let reading = Arc::new(AtomicUsize::new(2));
+    let new_sorter = |partition| {
+        Ok::<_, DataFusionError>(
+            ExternalSorter::new(
+                partition,
+                Arc::clone(&schema),
+                ordering.clone(),
+                ROWS,
+                workspace,
+                ExecutionOptions::default().sort_in_place_threshold_bytes,
+                SpillCompression::Uncompressed,
+                &ExecutionPlanMetricsSet::new(),
+                Arc::clone(&runtime),
+            )?
+            .with_partitions_reading_input(Arc::clone(&reading), PARTITIONS),
+        )
+    };
+    let mut sorter = new_sorter(0)?;
+    let mut sibling = new_sorter(1)?;
+    for batch in &input {
+        sorter.insert_batch(batch.clone()).await?;
+    }
+    let mut stream = sorter.sort().await?;
+    if sibling_finishes {
+        // The sibling reads all its (empty) input after this merge started.
+        let output: Vec<RecordBatch> = sibling.sort().await?.try_collect().await?;
+        assert!(output.is_empty());
+    }
+    let mut output = vec![];
+    while let Some(batch) = stream.try_next().await? {
+        output.push(batch);
+    }
+
+    assert_eq!(
+        concat_batches(&schema, &output)?,
+        sort_batch(&concat_batches(&schema, &input)?, &ordering, None)?
+    );
+    if sibling_finishes {
+        assert_eq!(sorter.spilled_rows(), total_rows);
+    } else {
+        assert!(sorter.spilled_rows() > total_rows);
+    }
+    drop(sibling);
+    Ok(())
+}
+
 /// A `SortExec` over `input_partitions` partitions with all rows in partition
 /// 0, and a context whose pool fits every run's buffers but not the headroom
 /// on top. Returns the sort, the context, and the number of rows.

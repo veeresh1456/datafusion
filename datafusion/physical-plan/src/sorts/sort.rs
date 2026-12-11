@@ -506,6 +506,7 @@ impl ExternalSorter {
                 .with_fan_in_headroom(
                     Arc::clone(&self.runtime.memory_pool),
                     other_partitions_reading,
+                    Arc::clone(&self.partitions_reading_input),
                     self.partitions,
                 )
                 .build()
@@ -2022,6 +2023,8 @@ impl ExecutionPlan for SortExec {
                 )))
             }
             (false, None) => {
+                // Under datafusion-distributed each task decodes its own plan,
+                // whose input reports the partitions that task runs.
                 let partitions = self.input.output_partitioning().partition_count();
                 let mut sorter = ExternalSorter::new(
                     partition,

@@ -11,6 +11,7 @@ use std::fmt::{Debug, Formatter};
 use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use arrow::datatypes::SchemaRef;
@@ -38,6 +39,9 @@ pub(crate) struct FanInHeadroom {
     pub(crate) pool: Arc<dyn MemoryPool>,
     /// Other partitions share `pool`, even if they hold nothing right now.
     pub(crate) siblings: bool,
+    /// Partitions still reading their input, read at each pass. This one
+    /// left the count before its final merge.
+    pub(crate) reading: Arc<AtomicUsize>,
     /// Partitions sharing `pool`, this one included.
     pub(crate) partitions: usize,
 }
@@ -49,17 +53,20 @@ impl FanInHeadroom {
         self.siblings || self.pool.reserved() > owned
     }
 
-    /// The most a merge may seat beyond the minimum two runs while sibling
+    /// The most a pass may seat beyond the minimum two runs while sibling
     /// partitions still read their input: its per-partition share of the
     /// pool's limit. Headroom alone leaves as much free as each merge takes,
     /// but merges that start one after another still add up and leave a
     /// partition still reading nothing (apache/datafusion#25804). Spark caps
-    /// each task's execution memory at 1/N of the pool the same way.
+    /// each task's execution memory at 1/N of the pool the same way. Checked
+    /// at each pass, so passes that start after the last reader finished
+    /// seat every run that fits instead of rewriting runs for no one.
     fn share(&self) -> Option<usize> {
+        if self.reading.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         match self.pool.memory_limit() {
-            MemoryLimit::Finite(limit) if self.siblings => {
-                Some(limit / self.partitions.max(1))
-            }
+            MemoryLimit::Finite(limit) => Some(limit / self.partitions.max(1)),
             _ => None,
         }
     }
@@ -1573,6 +1580,7 @@ mod tests {
         FanInHeadroom {
             pool: Arc::clone(pool),
             siblings,
+            reading: Arc::new(AtomicUsize::new(usize::from(siblings))),
             partitions: 1 + usize::from(siblings),
         }
     }

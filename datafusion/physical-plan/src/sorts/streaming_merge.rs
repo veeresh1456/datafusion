@@ -22,6 +22,7 @@ use datafusion_execution::memory_pool::{
 };
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 macro_rules! primitive_merge_helper {
     ($t:ty, $($v:ident),+) => {
@@ -176,18 +177,21 @@ impl<'a> StreamingMergeBuilder<'a> {
     ///
     /// `pool` is the execution pool: the parent of the merge pool when one is
     /// set, not the merge pool itself. `siblings` says other partitions share
-    /// that pool even when they hold nothing at the moment; while they do, the
-    /// merge seats runs only up to its share of the pool's limit among
-    /// `partitions`, this one included.
+    /// that pool even when they hold nothing at the moment. While `reading`,
+    /// the count of partitions still reading their input, is above zero at
+    /// the start of a pass, the pass seats runs only up to its share of the
+    /// pool's limit among `partitions`, this one included.
     pub(crate) fn with_fan_in_headroom(
         mut self,
         pool: Arc<dyn MemoryPool>,
         siblings: bool,
+        reading: Arc<AtomicUsize>,
         partitions: usize,
     ) -> Self {
         self.fan_in_headroom = Some(FanInHeadroom {
             pool,
             siblings,
+            reading,
             partitions,
         });
         self
