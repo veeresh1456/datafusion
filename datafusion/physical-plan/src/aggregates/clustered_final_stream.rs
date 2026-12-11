@@ -105,14 +105,14 @@ impl ClusteredFinalAggregateStream {
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
         let metrics = ClusteredAggregateTableMetrics::new(agg, partition);
         let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
+        // Spillable only when it spills. Upstream marks full group clustering
+        // spillable too, for a spiller's share of FairSpillPool, which gives a
+        // consumer that cannot spill only what spillers leave
+        // (apache/datafusion#17334). A pool that keeps memory for consumers
+        // that cannot spill would refuse it at its spill line.
         let reservation =
             MemoryConsumer::new(format!("ClusteredFinalAggregateStream[{partition}]"))
-                // HACK: Full group clustering uses a non-spilling execution
-                // path. There is a known race
-                // condition bug, and we set it to spillable to let it have larger
-                // memory budget to suppress the bug.
-                // Bug issue: https://github.com/apache/datafusion/issues/17334
-                .with_can_spill(true)
+                .with_can_spill(spills(group_clustering_mode, context))
                 .register(context.memory_pool());
         Self::new_with_input_and_metrics(
             agg,
@@ -155,9 +155,7 @@ impl ClusteredFinalAggregateStream {
         let input_schema = input.schema();
         let batch_size = context.session_config().batch_size();
 
-        let can_spill = matches!(group_clustering_mode, GroupClusteringMode::Partial(_))
-            && context.runtime_env().disk_manager.tmp_files_enabled();
-        let spill_context = if can_spill {
+        let spill_context = if spills(group_clustering_mode, context) {
             let Some(spill_metrics) = spill_metrics else {
                 return internal_err!(
                     "Spillable clustered final stream requires metrics"
@@ -305,6 +303,13 @@ impl ClusteredFinalAggregateStream {
         let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
         Box::pin(ObservedStream::new(stream, metrics, None))
     }
+}
+
+/// Whether the stream spills: only partially clustered groups can, and only
+/// with temporary files.
+fn spills(group_clustering_mode: &GroupClusteringMode, context: &TaskContext) -> bool {
+    matches!(group_clustering_mode, GroupClusteringMode::Partial(_))
+        && context.runtime_env().disk_manager.tmp_files_enabled()
 }
 
 impl Aggregating {

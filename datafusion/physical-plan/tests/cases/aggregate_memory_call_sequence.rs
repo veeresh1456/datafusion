@@ -840,7 +840,7 @@ async fn full_clustering_refusal_is_an_error() -> Result<()> {
     let run = one_group(AggregateMode::Final).run().await?;
     assert_eq!(run.clustering, GroupClusteringMode::Full);
     assert_snapshot!(run.snapshot, @r"
-    ClusteredFinalAggregateStream[0] register can_spill=true
+    ClusteredFinalAggregateStream[0] register can_spill=false
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
     ClusteredFinalAggregateStream[0] shrink [bytes]
