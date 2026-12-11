@@ -33,12 +33,13 @@ use arrow::compute::take_record_batch;
 use arrow::{
     array::{Array, ArrayRef, RecordBatchOptions, UInt32Array, UInt32Builder},
     compute::{concat, concat_batches, sort_to_indices, take_arrays},
-    datatypes::SchemaRef,
+    datatypes::{DataType, SchemaRef},
     record_batch::RecordBatch,
 };
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::utils::memory::RecordBatchMemoryTracker;
 use datafusion_common::utils::{
     evaluate_partition_ranges, get_at_indices, get_row_at_idx,
 };
@@ -46,6 +47,7 @@ use datafusion_common::{
     HashMap, Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err, exec_err,
 };
 use datafusion_execution::TaskContext;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_expr::ColumnarValue;
 use datafusion_expr::window_state::{PartitionBatchState, WindowAggState};
 use datafusion_physical_expr::window::{
@@ -507,6 +509,9 @@ impl ExecutionPlan for BoundedWindowAggExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let reservation =
+            MemoryConsumer::new(format!("BoundedWindowAggStream[{partition}]"))
+                .register(context.memory_pool());
         let input = self.input.execute(partition, context)?;
         let search_mode = self.get_search_algo()?;
         let stream = Box::pin(BoundedWindowAggStream::new(
@@ -517,6 +522,7 @@ impl ExecutionPlan for BoundedWindowAggExec {
             search_mode,
             partition,
             self.state_observer.clone(),
+            reservation,
         )?);
         Ok(stream)
     }
@@ -669,25 +675,35 @@ trait PartitionSearcher: Send {
     /// cannot receive any more values.
     fn mark_partition_end(&self, partition_buffers: &mut PartitionBatches);
 
-    /// Updates `input_buffer` and `partition_buffers` with the new `record_batch`.
+    /// Updates `input_buffer` and `partition_buffers` with the new
+    /// `record_batch`, counting the batches they start and stop holding in
+    /// `held`. Each concatenation copies rows while the batch it replaces is
+    /// still alive, so `held` reserves the most it counted at once, before the
+    /// old `input_buffer` is dropped.
     fn update_partition_batch(
         &mut self,
         input_buffer: &mut RecordBatch,
         record_batch: RecordBatch,
         window_expr: &[Arc<dyn WindowExpr>],
         partition_buffers: &mut PartitionBatches,
+        held: &mut HeldBatches,
     ) -> Result<()> {
         if record_batch.num_rows() == 0 {
             return Ok(());
         }
+        let mut peak = held.size();
         let partition_batches =
             self.evaluate_partition_batches(&record_batch, window_expr)?;
         for (partition_row, partition_batch) in partition_batches {
             if let Some(partition_batch_state) = partition_buffers.get_mut(&partition_row)
             {
-                partition_batch_state.record_batch =
-                    compact_kept(&partition_batch_state.record_batch)?;
-                partition_batch_state.extend(&partition_batch)?
+                let kept = compact_kept(&partition_batch_state.record_batch)?;
+                let replaced =
+                    std::mem::replace(&mut partition_batch_state.record_batch, kept);
+                partition_batch_state.extend(&partition_batch)?;
+                held.count_extended(&partition_batch_state.record_batch);
+                peak = peak.max(held.size());
+                held.uncount_partition(&replaced);
             } else {
                 let options = RecordBatchOptions::new()
                     .with_row_count(Some(partition_batch.num_rows()));
@@ -700,6 +716,8 @@ trait PartitionSearcher: Send {
                     partition_batch.columns().to_vec(),
                     &options,
                 )?;
+                held.shared.count_batch(&partition_batch);
+                peak = peak.max(held.size());
                 let partition_batch_state =
                     PartitionBatchState::new_with_batch(partition_batch);
                 partition_buffers.insert(partition_row, partition_batch_state);
@@ -708,7 +726,7 @@ trait PartitionSearcher: Send {
 
         self.mark_partition_end(partition_buffers);
 
-        *input_buffer = if input_buffer.num_rows() == 0 {
+        let new_input_buffer = if input_buffer.num_rows() == 0 {
             record_batch
         } else {
             concat_batches(
@@ -716,6 +734,10 @@ trait PartitionSearcher: Send {
                 [&compact_kept(input_buffer)?, &record_batch],
             )?
         };
+        held.shared.count_batch(&new_input_buffer);
+        held.reservation.try_resize(peak.max(held.size()))?;
+        held.shared.uncount_batch(input_buffer);
+        *input_buffer = new_input_buffer;
 
         Ok(())
     }
@@ -1179,6 +1201,98 @@ fn compact_kept(batch: &RecordBatch) -> Result<RecordBatch> {
     gc_sparse_view_arrays(batch)
 }
 
+/// The bytes a [`BoundedWindowAggStream`] holds in `input_buffer` and in its
+/// partitions' batches, each buffer counted once, after
+/// apache/datafusion#26986. A new partition's rows are a slice of an input
+/// batch, and pruning keeps slices of the same buffers, so only replacing or
+/// dropping a batch changes the count.
+struct HeldBatches {
+    /// `input_buffer` and the partition batches that can share buffers.
+    shared: RecordBatchMemoryTracker,
+    /// The partition batches that [`PartitionBatchState::extend`] copied into
+    /// buffers no other batch holds. Counting them without the per-buffer
+    /// bookkeeping of `shared` saves 3-18% where each input batch extends
+    /// nearly every partition (#26986's `bounded_window` benchmarks).
+    owned: usize,
+    /// Whether `concat` copies every buffer of the input's columns, so an
+    /// extended partition's batch can be counted in `owned`.
+    concat_copies: bool,
+    /// Reserves the counted bytes. They are only known once they exist, so
+    /// a batch is reserved right after it is built.
+    reservation: MemoryReservation,
+}
+
+impl HeldBatches {
+    fn new(schema: &SchemaRef, reservation: MemoryReservation) -> Self {
+        Self {
+            reservation,
+            shared: RecordBatchMemoryTracker::new(),
+            owned: 0,
+            concat_copies: schema
+                .fields()
+                .iter()
+                .all(|field| concat_copies_buffers(field.data_type())),
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.shared.memory_usage() + self.owned
+    }
+
+    /// Reserves what is counted now, after batches were dropped.
+    fn resize(&mut self) -> Result<()> {
+        let size = self.size();
+        self.reservation.try_resize(size)
+    }
+
+    /// Counts a partition's batch that `extend` just built.
+    fn count_extended(&mut self, batch: &RecordBatch) {
+        if self.concat_copies {
+            self.owned += owned_batch_memory_size(batch);
+        } else {
+            self.shared.count_batch(batch);
+        }
+    }
+
+    /// Stops counting a partition's batch that is replaced or dropped.
+    fn uncount_partition(&mut self, batch: &RecordBatch) {
+        if self.shared.is_counted(batch) {
+            self.shared.uncount_batch(batch);
+        } else {
+            let size = owned_batch_memory_size(batch);
+            debug_assert!(size <= self.owned, "{size} > {} owned", self.owned);
+            self.owned = self.owned.saturating_sub(size);
+        }
+    }
+}
+
+/// Whether `concat` copies every buffer of `data_type` into new buffers. It
+/// keeps the data buffers of view types and can keep the values of
+/// dictionary and run-end encoded types, which nested types can hold too.
+fn concat_copies_buffers(data_type: &DataType) -> bool {
+    data_type.is_primitive()
+        || matches!(
+            data_type,
+            DataType::Null
+                | DataType::Boolean
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::FixedSizeBinary(_)
+        )
+}
+
+/// The memory of the buffers of `batch`, which shares none of them with
+/// another batch, so they need no deduplication.
+fn owned_batch_memory_size(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|array| array.get_buffer_memory_size())
+        .sum()
+}
+
 /// Calculates partition by expression results for each window expression
 /// on `record_batch`.
 fn evaluate_partition_by_column_values(
@@ -1243,6 +1357,8 @@ pub struct BoundedWindowAggStream {
     /// finalized per-window-expression state for every partition key that is
     /// about to be dropped.
     state_observer: Option<Arc<dyn WindowStateObserver>>,
+    /// The bytes `input_buffer` and `partition_buffers` hold, reserved.
+    held: HeldBatches,
 }
 
 impl BoundedWindowAggStream {
@@ -1312,6 +1428,7 @@ impl Stream for BoundedWindowAggStream {
 
 impl BoundedWindowAggStream {
     /// Create a new BoundedWindowAggStream
+    #[expect(clippy::too_many_arguments)]
     fn new(
         schema: SchemaRef,
         window_expr: Vec<Arc<dyn WindowExpr>>,
@@ -1320,7 +1437,9 @@ impl BoundedWindowAggStream {
         search_mode: Box<dyn PartitionSearcher>,
         partition_idx: usize,
         state_observer: Option<Arc<dyn WindowStateObserver>>,
+        reservation: MemoryReservation,
     ) -> Result<Self> {
+        let held = HeldBatches::new(&input.schema(), reservation);
         let state = window_expr.iter().map(|_| IndexMap::default()).collect();
         let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
         Ok(Self {
@@ -1336,6 +1455,7 @@ impl BoundedWindowAggStream {
             most_recent_row: None,
             partition_idx,
             state_observer,
+            held,
         })
     }
 
@@ -1410,8 +1530,11 @@ impl BoundedWindowAggStream {
                     batch,
                     &self.window_expr,
                     &mut self.partition_buffers,
+                    &mut self.held,
                 )?;
-                if let Some(batch) = self.compute_aggregates()? {
+                let output = self.compute_aggregates()?;
+                self.held.resize()?;
+                if let Some(batch) = output {
                     return Poll::Ready(Some(Ok(batch)));
                 }
                 self.poll_next_inner(cx)
@@ -1428,7 +1551,9 @@ impl BoundedWindowAggStream {
                 for (_, partition_batch_state) in self.partition_buffers.iter_mut() {
                     partition_batch_state.is_end = true;
                 }
-                if let Some(batch) = self.compute_aggregates()? {
+                let output = self.compute_aggregates()?;
+                self.held.resize()?;
+                if let Some(batch) = output {
                     return Poll::Ready(Some(Ok(batch)));
                 }
                 Poll::Ready(None)
@@ -1454,8 +1579,13 @@ impl BoundedWindowAggStream {
         // Remove partitions which we know already ended (is_end flag is true).
         // Since the retain method preserves insertion order, we still have
         // ordering in between partitions after removal.
-        self.partition_buffers
-            .retain(|_, partition_batch_state| !partition_batch_state.is_end);
+        let held = &mut self.held;
+        self.partition_buffers.retain(|_, partition_batch_state| {
+            if partition_batch_state.is_end {
+                held.uncount_partition(&partition_batch_state.record_batch);
+            }
+            !partition_batch_state.is_end
+        });
         // Likewise, drop per-window-expression state for ended partitions.
         for window_agg_state in self.window_agg_states.iter_mut() {
             window_agg_state.retain(|_, WindowState { state, .. }| !state.is_end);
@@ -3220,6 +3350,101 @@ mod tests {
         Ok(())
     }
 
+    /// A frame that reaches far ahead holds every row until the input ends:
+    /// the input buffer and the partition's rows, each concatenated anew with
+    /// every input batch. They must fit the memory pool, or the query fails
+    /// cleanly instead of running past its limit.
+    #[rstest::rstest]
+    #[case::past_the_pool(1024, false)]
+    #[case::fits(8192, true)]
+    #[tokio::test]
+    async fn test_bounded_window_agg_reserves_held_rows(
+        #[case] pool_kib: usize,
+        #[case] fits: bool,
+    ) -> Result<()> {
+        use arrow::array::{AsArray, Int64Array};
+        use arrow::datatypes::Int64Type;
+        use datafusion_common::DataFusionError;
+        use datafusion_execution::memory_pool::GreedyMemoryPool;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let (batches, rows) = (64, 1024);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        // Sorted by `a`, each batch with its own buffer: 512 KiB in all.
+        let input = (0..batches)
+            .map(|batch| {
+                let values = (batch * rows..(batch + 1) * rows).map(|v| v as i64);
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from_iter_values(values))],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let ordering: LexOrdering =
+            [PhysicalSortExpr::new_default(col("a", &schema)?)].into();
+        let source = TestMemoryExec::try_new(&[input], Arc::clone(&schema), None)?
+            .try_with_sort_information(vec![ordering.clone()])?;
+        let source: Arc<dyn ExecutionPlan> =
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(source)));
+        // sum(a) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND 1000000 FOLLOWING)
+        let sum = create_window_expr(
+            &WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+            "sum".to_string(),
+            &[col("a", &schema)?],
+            &[],
+            &ordering,
+            Arc::new(WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::CurrentRow,
+                WindowFrameBound::Following(ScalarValue::UInt64(Some(1_000_000))),
+            )),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let window = BoundedWindowAggExec::try_new(
+            vec![sum],
+            source,
+            InputOrderMode::Sorted,
+            false,
+        )?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_kib * 1024)))
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let output = collect(window.execute(0, context)?).await;
+        if !fits {
+            let err = output.expect_err("the held rows exceed the pool");
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "{err}"
+            );
+            assert!(
+                err.to_string().contains("BoundedWindowAggStream[0]"),
+                "{err}"
+            );
+            return Ok(());
+        }
+        let n = (batches * rows) as i64;
+        let sums = output?
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(1)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        let expected = (0..n)
+            .map(|i| n * (n - 1) / 2 - i * (i - 1) / 2)
+            .collect::<Vec<_>>();
+        assert_eq!(sums, expected);
+        Ok(())
+    }
+
     /// `lag` keeps the last rows of its partition: a slice that pins the view
     /// data buffers of every batch it came from, and that each new batch is
     /// concatenated onto. Unless the kept rows are compacted, the partition's
@@ -3279,6 +3504,8 @@ mod tests {
             exec.get_search_algo()?,
             0,
             None,
+            datafusion_execution::memory_pool::MemoryConsumer::new("test")
+                .register(TaskContext::default().memory_pool()),
         )?;
 
         let mut lags = vec![];

@@ -33,9 +33,11 @@ use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::utils::{evaluate_partition_ranges, transpose};
 use datafusion_common::{Result, assert_eq_or_internal_err};
 use datafusion_execution::TaskContext;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_physical_expr_common::sort_expr::{
     OrderingRequirements, PhysicalSortExpr,
 };
@@ -294,6 +296,8 @@ impl ExecutionPlan for WindowAggExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let reservation = MemoryConsumer::new(format!("WindowAggStream[{partition}]"))
+            .register(context.memory_pool());
         let input = self.input.execute(partition, context)?;
         let stream = Box::pin(WindowAggStream::new(
             Arc::clone(&self.schema),
@@ -302,6 +306,7 @@ impl ExecutionPlan for WindowAggExec {
             BaselineMetrics::new(&self.metrics, partition),
             self.partition_by_sort_keys()?,
             self.ordered_partition_by_indices.clone(),
+            reservation,
         )?);
         Ok(stream)
     }
@@ -495,6 +500,13 @@ pub struct WindowAggStream {
     partition_by_sort_keys: Vec<PhysicalSortExpr>,
     baseline_metrics: BaselineMetrics,
     ordered_partition_by_indices: Vec<usize>,
+    /// Counts each buffer the stream holds once: the buffered batches can be
+    /// slices of one parent, and their concatenation and the window results
+    /// can share buffers with them.
+    batch_memory: RecordBatchMemoryCounter,
+    /// Reserves the buffered input and, while computing, its concatenation
+    /// and the window results.
+    reservation: MemoryReservation,
 }
 
 impl WindowAggStream {
@@ -506,6 +518,7 @@ impl WindowAggStream {
         baseline_metrics: BaselineMetrics,
         partition_by_sort_keys: Vec<PhysicalSortExpr>,
         ordered_partition_by_indices: Vec<usize>,
+        reservation: MemoryReservation,
     ) -> Result<Self> {
         // In WindowAggExec all partition by columns should be ordered.
         assert_eq_or_internal_err!(
@@ -522,14 +535,20 @@ impl WindowAggStream {
             baseline_metrics,
             partition_by_sort_keys,
             ordered_partition_by_indices,
+            batch_memory: RecordBatchMemoryCounter::new(),
+            reservation,
         })
     }
 
-    fn compute_aggregates(&self) -> Result<Option<RecordBatch>> {
+    fn compute_aggregates(&mut self) -> Result<Option<RecordBatch>> {
         // record compute time on drop
         let _timer = self.baseline_metrics.elapsed_compute().timer();
 
+        // The buffered batches stay alive until the output is built, so their
+        // concatenation needs as much memory again.
         let batch = concat_batches(&self.input.schema(), &self.batches)?;
+        self.reservation
+            .try_grow(self.batch_memory.count_batch(&batch))?;
         if batch.num_rows() == 0 {
             return Ok(None);
         }
@@ -551,10 +570,22 @@ impl WindowAggStream {
                 &batch.slice(partition_point.start, length),
             )?)
         }
+        // Each partition's results stay alive until concatenated into the
+        // output columns.
+        let results_size = partition_results
+            .iter()
+            .flatten()
+            .map(|array| self.batch_memory.count_array(array.as_ref()))
+            .sum::<usize>();
+        self.reservation.try_grow(results_size)?;
         let columns = transpose(partition_results)
             .iter()
             .map(|elems| concat(&elems.iter().map(|x| x.as_ref()).collect::<Vec<_>>()))
             .collect::<Result<Vec<ArrayRef>, ArrowError>>()?;
+        for column in &columns {
+            self.reservation
+                .try_grow(self.batch_memory.count_array(column.as_ref()))?;
+        }
 
         // combine with the original cols
         // note the setup of window aggregates is that they newly calculated window
@@ -594,8 +625,14 @@ impl WindowAggStream {
         loop {
             return Poll::Ready(Some(match ready!(self.input.poll_next_unpin(cx)) {
                 Some(Ok(batch)) => {
-                    self.batches.push(batch);
-                    continue;
+                    let size = self.batch_memory.count_batch(&batch);
+                    match self.reservation.try_grow(size) {
+                        Ok(()) => {
+                            self.batches.push(batch);
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 Some(Err(e)) => Err(e),
                 None => {
@@ -603,7 +640,13 @@ impl WindowAggStream {
                     // the final aggregates.
                     let input_schema = self.input.schema();
                     self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
-                    let Some(result) = self.compute_aggregates()? else {
+                    let result = self.compute_aggregates();
+                    // Like other operators' output, the emitted batch is not
+                    // reserved, so release the buffered input with its
+                    // reservation.
+                    self.batches.clear();
+                    self.reservation.free();
+                    let Some(result) = result? else {
                         return Poll::Ready(None);
                     };
                     self.finished = true;
@@ -635,6 +678,7 @@ mod tests {
         WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
     };
     use datafusion_functions_aggregate::count::count_udaf;
+    use datafusion_functions_aggregate::sum::sum_udaf;
 
     #[test]
     fn test_window_agg_cardinality_effect() -> Result<()> {
@@ -664,6 +708,94 @@ mod tests {
             window.cardinality_effect(),
             CardinalityEffect::Equal
         ));
+        Ok(())
+    }
+
+    /// `WindowAggExec` buffers its whole input, then concatenates it while the
+    /// buffered batches are alive. Both must fit the memory pool, or the query
+    /// fails cleanly instead of running past its limit. Slices of one batch
+    /// share its buffer, which is counted once.
+    #[rstest::rstest]
+    #[case::input_past_the_pool(96, false, false)]
+    #[case::concatenation_past_the_pool(192, false, false)]
+    #[case::fits(640, false, true)]
+    #[case::slices_of_one_batch_fit(640, true, true)]
+    #[tokio::test]
+    async fn test_window_agg_reserves_buffered_input(
+        #[case] pool_kib: usize,
+        #[case] sliced: bool,
+        #[case] fits: bool,
+    ) -> Result<()> {
+        use crate::common::collect;
+        use arrow::array::{AsArray, Int64Array};
+        use arrow::datatypes::Int64Type;
+        use datafusion_common::DataFusionError;
+        use datafusion_execution::memory_pool::GreedyMemoryPool;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        // 16 batches of 1,024 rows: 128 KiB of input.
+        let (batches, rows) = (16, 1024);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let batch = |values: std::ops::Range<usize>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from_iter_values(
+                    values.map(|v| v as i64),
+                ))],
+            )
+        };
+        let input = if sliced {
+            let whole = batch(0..batches * rows)?;
+            (0..batches)
+                .map(|b| whole.slice(b * rows, rows))
+                .collect::<Vec<_>>()
+        } else {
+            (0..batches)
+                .map(|b| batch(b * rows..(b + 1) * rows))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let input = TestMemoryExec::try_new_exec(&[input], Arc::clone(&schema), None)?;
+        // sum(a) OVER ()
+        let sum = create_window_expr(
+            &WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+            "sum".to_string(),
+            &[crate::expressions::col("a", &schema)?],
+            &[],
+            &[],
+            Arc::new(WindowFrame::new(None)),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let window = WindowAggExec::try_new(vec![sum], input, false)?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_kib * 1024)))
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let output = collect(window.execute(0, context)?).await;
+        if !fits {
+            let err = output.expect_err("the buffered input exceeds the pool");
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "{err}"
+            );
+            assert!(err.to_string().contains("WindowAggStream[0]"), "{err}");
+            return Ok(());
+        }
+        let n = (batches * rows) as i64;
+        let sums = output?
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(1)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sums, vec![n * (n - 1) / 2; batches * rows]);
         Ok(())
     }
 }
