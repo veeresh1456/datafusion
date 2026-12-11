@@ -316,6 +316,8 @@ struct ExternalSorter {
     /// Partitions of the owning `SortExec`, this one included, still reading
     /// their input. Each one will need memory from the pool this sort shares.
     partitions_reading_input: Arc<AtomicUsize>,
+    /// Partitions of the owning `SortExec`, this one included.
+    partitions: usize,
     /// Whether this partition is still counted in `partitions_reading_input`.
     /// It leaves the count when it starts its final sort, or when it is
     /// dropped before that (its stream dropped early, or its input failed).
@@ -386,15 +388,21 @@ impl ExternalSorter {
             sort_in_place_threshold_bytes,
             row_key_views,
             partitions_reading_input: Arc::new(AtomicUsize::new(1)),
+            partitions: 1,
             reading_input: true,
             sort_concurrency: Arc::new(OnceLock::new()),
         })
     }
 
     /// Share the count of partitions still reading their input with the
-    /// other partitions of this sort. It must include this partition.
-    fn with_partitions_reading_input(mut self, reading: Arc<AtomicUsize>) -> Self {
+    /// other `partitions` of this sort. Both include this partition.
+    fn with_partitions_reading_input(
+        mut self,
+        reading: Arc<AtomicUsize>,
+        partitions: usize,
+    ) -> Self {
         self.partitions_reading_input = reading;
+        self.partitions = partitions;
         self
     }
 
@@ -498,6 +506,7 @@ impl ExternalSorter {
                 .with_fan_in_headroom(
                     Arc::clone(&self.runtime.memory_pool),
                     other_partitions_reading,
+                    self.partitions,
                 )
                 .build()
         } else {
@@ -2013,6 +2022,7 @@ impl ExecutionPlan for SortExec {
                 )))
             }
             (false, None) => {
+                let partitions = self.input.output_partitioning().partition_count();
                 let mut sorter = ExternalSorter::new(
                     partition,
                     input.schema(),
@@ -2024,13 +2034,13 @@ impl ExecutionPlan for SortExec {
                     &self.metrics_set,
                     context.runtime_env(),
                 )?
-                .with_partitions_reading_input(Arc::clone(
-                    self.partitions_reading_input.get_or_init(|| {
-                        Arc::new(AtomicUsize::new(
-                            self.input.output_partitioning().partition_count(),
-                        ))
-                    }),
-                ));
+                .with_partitions_reading_input(
+                    Arc::clone(
+                        self.partitions_reading_input
+                            .get_or_init(|| Arc::new(AtomicUsize::new(partitions))),
+                    ),
+                    partitions,
+                );
                 sorter.sort_concurrency = Arc::clone(&self.sort_concurrency);
                 Ok(Box::pin(RecordBatchStreamAdapter::new(
                     self.schema(),

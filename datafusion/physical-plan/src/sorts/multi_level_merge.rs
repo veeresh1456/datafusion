@@ -15,7 +15,9 @@ use std::task::{Context, Poll};
 
 use arrow::datatypes::SchemaRef;
 use datafusion_common::{Result, internal_err, resources_err};
-use datafusion_execution::memory_pool::{MemoryPool, MemoryReservation, MergeMemoryPool};
+use datafusion_execution::memory_pool::{
+    MemoryLimit, MemoryPool, MemoryReservation, MergeMemoryPool,
+};
 
 use crate::sorts::builder::try_grow_reservation_to_at_least;
 use crate::sorts::sort::get_reserved_bytes_for_record_batch_size;
@@ -36,6 +38,8 @@ pub(crate) struct FanInHeadroom {
     pub(crate) pool: Arc<dyn MemoryPool>,
     /// Other partitions share `pool`, even if they hold nothing right now.
     pub(crate) siblings: bool,
+    /// Partitions sharing `pool`, this one included.
+    pub(crate) partitions: usize,
 }
 
 impl FanInHeadroom {
@@ -43,6 +47,21 @@ impl FanInHeadroom {
     /// or the pool holds more than the `owned` bytes this merge holds in it.
     fn is_contended(&self, owned: usize) -> bool {
         self.siblings || self.pool.reserved() > owned
+    }
+
+    /// The most a merge may seat beyond the minimum two runs while sibling
+    /// partitions still read their input: its per-partition share of the
+    /// pool's limit. Headroom alone leaves as much free as each merge takes,
+    /// but merges that start one after another still add up and leave a
+    /// partition still reading nothing (apache/datafusion#25804). Spark caps
+    /// each task's execution memory at 1/N of the pool the same way.
+    fn share(&self) -> Option<usize> {
+        match self.pool.memory_limit() {
+            MemoryLimit::Finite(limit) if self.siblings => {
+                Some(limit / self.partitions.max(1))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -633,6 +652,7 @@ impl MultiLevelMergeBuilder {
             .fan_in_headroom
             .as_ref()
             .is_some_and(|headroom| headroom.is_contended(owned));
+        let share = self.fan_in_headroom.as_ref().and_then(FanInHeadroom::share);
 
         for (spill, _) in &self.sorted_spill_files {
             if number_of_spills_to_read_for_current_phase >= max_spill_files
@@ -662,7 +682,11 @@ impl MultiLevelMergeBuilder {
                 && fan_in_contended
                 && number_of_spills_to_read_for_current_phase
                     >= minimum_number_of_required_streams;
-            let admission = if check_fan_in_headroom {
+            let admission = if check_fan_in_headroom
+                && share.is_some_and(|share| total_needed > share)
+            {
+                resources_err!("Spill merge exceeds its share of the memory pool")
+            } else if check_fan_in_headroom {
                 // Ask the pool for what this merge takes beyond its own
                 // workspace, plus as much again, then return the spare bytes.
                 match total_needed.checked_add(total_needed.saturating_sub(owned)) {
@@ -1549,6 +1573,7 @@ mod tests {
         FanInHeadroom {
             pool: Arc::clone(pool),
             siblings,
+            partitions: 1 + usize::from(siblings),
         }
     }
 

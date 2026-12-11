@@ -176,13 +176,20 @@ impl<'a> StreamingMergeBuilder<'a> {
     ///
     /// `pool` is the execution pool: the parent of the merge pool when one is
     /// set, not the merge pool itself. `siblings` says other partitions share
-    /// that pool even when they hold nothing at the moment.
+    /// that pool even when they hold nothing at the moment; while they do, the
+    /// merge seats runs only up to its share of the pool's limit among
+    /// `partitions`, this one included.
     pub(crate) fn with_fan_in_headroom(
         mut self,
         pool: Arc<dyn MemoryPool>,
         siblings: bool,
+        partitions: usize,
     ) -> Self {
-        self.fan_in_headroom = Some(FanInHeadroom { pool, siblings });
+        self.fan_in_headroom = Some(FanInHeadroom {
+            pool,
+            siblings,
+            partitions,
+        });
         self
     }
 
