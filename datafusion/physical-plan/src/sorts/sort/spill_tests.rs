@@ -1702,6 +1702,87 @@ async fn test_sort_exec_rerun_without_reset_state_keeps_no_headroom() -> Result<
     Ok(())
 }
 
+/// A final merge that starts while sibling partitions still read their input
+/// seats runs only up to its share of the pool among the sort's partitions,
+/// and merges the rest in more passes. Partition 0 spills 14 runs and starts
+/// its final merge before partition 1 reads its one batch. Seating every run
+/// the headroom admits leaves partition 1 too little to sort that batch, and
+/// its sort fails; within its 1/16 share the merge leaves room for it.
+#[tokio::test]
+async fn test_final_spilled_merge_keeps_to_its_share_while_siblings_read_input()
+-> Result<()> {
+    const PARTITIONS: usize = 16;
+    const ROWS: usize = 256;
+    let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
+    let keys = |first: usize, rows: usize| -> Result<RecordBatch> {
+        let keys = (first..first + rows).map(|row| ((row * 2654435761) % 1000003) as i64);
+        Ok(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(keys))],
+        )?)
+    };
+    let batch_bytes = ROWS * size_of::<i64>();
+    // What a merge reserves to read one run: two buffered batches.
+    let run_bytes =
+        2 * get_reserved_bytes_for_record_batch_size(batch_bytes, batch_bytes);
+    let pool_bytes = 80 * run_bytes;
+    let workspace = 2 * run_bytes;
+    // A sort reserves each buffered batch and its sorted copy, so partition 0
+    // writes a run each time it buffers what fits beside its workspace.
+    let batches_per_run = (pool_bytes - workspace) / (2 * batch_bytes);
+    let merging = (0..14 * batches_per_run)
+        .map(|batch| keys(batch * ROWS, ROWS))
+        .collect::<Result<Vec<_>>>()?;
+    // Partition 1 needs its workspace and twice its batch: all of the pool
+    // but partition 0's share and two runs' buffers.
+    let reading_bytes = pool_bytes - pool_bytes / PARTITIONS - workspace - 2 * run_bytes;
+    let reading = keys(merging.len() * ROWS, reading_bytes / 2 / size_of::<i64>())?;
+
+    let mut partitions = vec![merging.clone(), vec![reading.clone()]];
+    partitions.resize(PARTITIONS, vec![]);
+    let input = TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+    let ordering: LexOrdering = [PhysicalSortExpr::new_default(Arc::new(Column::new(
+        "key", 0,
+    )))]
+    .into();
+    let sort = SortExec::new(ordering.clone(), input).with_preserve_partitioning(true);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_bytes)))
+        .build_arc()?;
+    let context = Arc::new(
+        TaskContext::default()
+            .with_session_config(
+                SessionConfig::new()
+                    .with_batch_size(ROWS)
+                    .with_sort_spill_reservation_bytes(workspace),
+            )
+            .with_runtime(runtime),
+    );
+
+    // Partition 0 reads all its input and seats its runs on the first poll.
+    let mut merge = sort.execute(0, Arc::clone(&context))?;
+    let first = merge
+        .try_next()
+        .await?
+        .expect("partition 0 must produce output");
+    let sorted: Vec<RecordBatch> =
+        sort.execute(1, Arc::clone(&context))?.try_collect().await?;
+    let mut merged = vec![first];
+    while let Some(batch) = merge.try_next().await? {
+        merged.push(batch);
+    }
+
+    assert_eq!(
+        concat_batches(&schema, &merged)?,
+        sort_batch(&concat_batches(&schema, &merging)?, &ordering, None)?
+    );
+    assert_eq!(
+        concat_batches(&schema, &sorted)?,
+        sort_batch(&reading, &ordering, None)?
+    );
+    Ok(())
+}
+
 /// A `SortExec` over `input_partitions` partitions with all rows in partition
 /// 0, and a context whose pool fits every run's buffers but not the headroom
 /// on top. Returns the sort, the context, and the number of rows.
