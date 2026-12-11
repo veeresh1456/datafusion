@@ -43,6 +43,7 @@ use arrow_select::dictionary::garbage_collect_any_dictionary;
 use datafusion_common::config::SpillCompression;
 use datafusion_common::{Result, internal_datafusion_err};
 use datafusion_execution::RecordBatchStream;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_execution::spill_file::SpillFile;
 use futures::Stream;
 use log::debug;
@@ -1058,6 +1059,37 @@ fn should_gc_view_array<T: ByteViewType>(
 
     // `total_buffer_bytes_used` is the size of the data buffer `gc()` writes
     data_size > MIN_BUFFER_SIZE_FOR_GC && array.total_buffer_bytes_used() < data_size
+}
+
+/// Grows `reservation` by `additional` bytes its consumer must hold to make
+/// progress where spilling cannot help, such as when it holds nothing to spill.
+///
+/// A pool may refuse a consumer that can spill before the pool is full, to keep
+/// the rest for consumers that cannot spill. Such a refusal here would fail the
+/// query while memory is free. So a refused consumer that can spill asks again
+/// as a consumer that cannot: if that is granted, the bytes are charged to
+/// `reservation`, and its next refusal makes it spill. Otherwise the pool is
+/// out of memory and the first refusal is returned. A pool that treats both
+/// kinds alike refuses both, as before.
+pub(crate) fn try_grow_to_make_progress(
+    pool: &Arc<dyn MemoryPool>,
+    reservation: &MemoryReservation,
+    additional: usize,
+) -> Result<()> {
+    let Err(refused) = reservation.try_grow(additional) else {
+        return Ok(());
+    };
+    if !reservation.consumer().can_spill() {
+        return Err(refused);
+    }
+    let check = MemoryConsumer::new(reservation.consumer().name()).register(pool);
+    if check.try_grow(additional).is_err() {
+        return Err(refused);
+    }
+    // Charge the bytes before the check returns them, so that no other
+    // consumer can take them in between.
+    reservation.grow(additional);
+    Ok(())
 }
 
 #[cfg(test)]

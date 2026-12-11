@@ -34,7 +34,10 @@ use crate::sorts::IncrementalSortIterator;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
 use crate::spill::spill_manager::SpillManager;
-use crate::spill::{gc_sparse_view_arrays, gc_view_arrays, get_record_batch_memory_size};
+use crate::spill::{
+    gc_sparse_view_arrays, gc_view_arrays, get_record_batch_memory_size,
+    try_grow_to_make_progress,
+};
 use crate::statistics::{ChildStats, StatisticsArgs, with_per_partition_fetch};
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 use crate::topk::TopK;
@@ -1190,26 +1193,32 @@ impl ExternalSorter {
             &self.row_key_views,
         )?;
 
-        match self.reservation.try_grow(size) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                if self.in_mem_batches.is_empty() {
-                    return Err(Self::err_with_oom_context(e));
-                }
-
-                // Spill and try again. Nothing is buffered after the spill, so
-                // `input` shares no buffers with a buffered batch.
-                self.sort_and_spill_in_mem_batches().await?;
-                let size = get_reserved_bytes_for_next_record_batch(
-                    input,
-                    self.in_mem_batches_counter.as_mut(),
-                    &self.row_key_views,
-                )?;
-                self.reservation
-                    .try_grow(size)
-                    .map_err(Self::err_with_oom_context)
-            }
+        // Holding nothing to spill, a refusal would fail the sort even when the
+        // pool refuses only consumers that can spill and has memory left. Take
+        // the batch then, and spill it at the next refusal, as NestedLoopJoin
+        // takes its fallback chunk.
+        if self.in_mem_batches.is_empty() {
+            return try_grow_to_make_progress(
+                &self.runtime.memory_pool,
+                &self.reservation,
+                size,
+            )
+            .map_err(Self::err_with_oom_context);
         }
+        if self.reservation.try_grow(size).is_ok() {
+            return Ok(());
+        }
+
+        // Spill and try again. Nothing is buffered after the spill, so
+        // `input` shares no buffers with a buffered batch.
+        self.sort_and_spill_in_mem_batches().await?;
+        let size = get_reserved_bytes_for_next_record_batch(
+            input,
+            self.in_mem_batches_counter.as_mut(),
+            &self.row_key_views,
+        )?;
+        try_grow_to_make_progress(&self.runtime.memory_pool, &self.reservation, size)
+            .map_err(Self::err_with_oom_context)
     }
 
     /// Wraps the error with a context message suggesting settings to tweak.
