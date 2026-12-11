@@ -18,6 +18,7 @@ use super::aggregate_hash_table::{ClusteredAggregateTable, PartialMarker};
 use crate::aggregates::AggregateMode;
 use crate::aggregates::order::{GroupClustering, GroupClusteringMode};
 use crate::metrics::{BaselineMetrics, MetricBuilder, SpillMetrics};
+use crate::spill::try_grow_to_make_progress;
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 use crate::{SendableRecordBatchStream, metrics};
 
@@ -164,7 +165,13 @@ impl ClusteredPartialAggregateStream {
                 .register(context.memory_pool());
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
-        reservation.try_grow(table.memory_size())?;
+        // It is built already, so a stream that holds nothing to spill takes it past
+        // a spill line.
+        try_grow_to_make_progress(
+            context.memory_pool(),
+            &reservation,
+            table.memory_size(),
+        )?;
 
         Ok(Self {
             reservation,

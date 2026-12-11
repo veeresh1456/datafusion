@@ -25,6 +25,7 @@ use super::{AggregateExec, create_schema};
 use crate::SendableRecordBatchStream;
 use crate::aggregates::AggregateMode;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
+use crate::spill::try_grow_to_make_progress;
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 
 /// Hash aggregation can run the full logical aggregation in one operator. This
@@ -195,7 +196,13 @@ impl SingleHashAggregateStream {
                 .register(context.memory_pool());
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
-        reservation.try_grow(hash_table.memory_size())?;
+        // It is built already, so a stream that holds nothing to spill takes it past
+        // a spill line.
+        try_grow_to_make_progress(
+            context.memory_pool(),
+            &reservation,
+            hash_table.memory_size(),
+        )?;
 
         Ok(Self {
             reservation,
