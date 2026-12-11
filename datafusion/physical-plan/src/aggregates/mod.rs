@@ -3926,7 +3926,9 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 2 * KEYS_PER_PREFIX);
-        assert!(pool.peak_reserved() <= MEMORY_LIMIT);
+        // The replay cannot spill, so with a peer that holds nothing FairSpillPool
+        // lets it use the whole pool, not a spiller's half.
+        assert!(pool.peak_reserved() <= pool_limit);
         let metrics = aggregate.metrics().unwrap();
         assert!(metrics.spill_count().unwrap() > 1);
         assert!(metrics.spilled_rows().unwrap() > 0);
