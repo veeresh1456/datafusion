@@ -635,6 +635,7 @@ mod tests {
         WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
     };
     use datafusion_functions_aggregate::count::count_udaf;
+    use datafusion_functions_aggregate::sum::sum_udaf;
 
     #[test]
     fn test_window_agg_cardinality_effect() -> Result<()> {
@@ -664,6 +665,94 @@ mod tests {
             window.cardinality_effect(),
             CardinalityEffect::Equal
         ));
+        Ok(())
+    }
+
+    /// `WindowAggExec` buffers its whole input, then concatenates it while the
+    /// buffered batches are alive. Both must fit the memory pool, or the query
+    /// fails cleanly instead of running past its limit. Slices of one batch
+    /// share its buffer, which is counted once.
+    #[rstest::rstest]
+    #[case::input_past_the_pool(96, false, false)]
+    #[case::concatenation_past_the_pool(192, false, false)]
+    #[case::fits(640, false, true)]
+    #[case::slices_of_one_batch_fit(640, true, true)]
+    #[tokio::test]
+    async fn test_window_agg_reserves_buffered_input(
+        #[case] pool_kib: usize,
+        #[case] sliced: bool,
+        #[case] fits: bool,
+    ) -> Result<()> {
+        use crate::common::collect;
+        use arrow::array::{AsArray, Int64Array};
+        use arrow::datatypes::Int64Type;
+        use datafusion_common::DataFusionError;
+        use datafusion_execution::memory_pool::GreedyMemoryPool;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        // 16 batches of 1,024 rows: 128 KiB of input.
+        let (batches, rows) = (16, 1024);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let batch = |values: std::ops::Range<usize>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from_iter_values(
+                    values.map(|v| v as i64),
+                ))],
+            )
+        };
+        let input = if sliced {
+            let whole = batch(0..batches * rows)?;
+            (0..batches)
+                .map(|b| whole.slice(b * rows, rows))
+                .collect::<Vec<_>>()
+        } else {
+            (0..batches)
+                .map(|b| batch(b * rows..(b + 1) * rows))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let input = TestMemoryExec::try_new_exec(&[input], Arc::clone(&schema), None)?;
+        // sum(a) OVER ()
+        let sum = create_window_expr(
+            &WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+            "sum".to_string(),
+            &[crate::expressions::col("a", &schema)?],
+            &[],
+            &[],
+            Arc::new(WindowFrame::new(None)),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let window = WindowAggExec::try_new(vec![sum], input, false)?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_kib * 1024)))
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let output = collect(window.execute(0, context)?).await;
+        if !fits {
+            let err = output.expect_err("the buffered input exceeds the pool");
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "{err}"
+            );
+            assert!(err.to_string().contains("WindowAggStream[0]"), "{err}");
+            return Ok(());
+        }
+        let n = (batches * rows) as i64;
+        let sums = output?
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(1)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sums, vec![n * (n - 1) / 2; batches * rows]);
         Ok(())
     }
 }

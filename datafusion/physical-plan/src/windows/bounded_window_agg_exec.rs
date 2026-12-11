@@ -3220,6 +3220,101 @@ mod tests {
         Ok(())
     }
 
+    /// A frame that reaches far ahead holds every row until the input ends:
+    /// the input buffer and the partition's rows, each concatenated anew with
+    /// every input batch. They must fit the memory pool, or the query fails
+    /// cleanly instead of running past its limit.
+    #[rstest::rstest]
+    #[case::past_the_pool(1024, false)]
+    #[case::fits(8192, true)]
+    #[tokio::test]
+    async fn test_bounded_window_agg_reserves_held_rows(
+        #[case] pool_kib: usize,
+        #[case] fits: bool,
+    ) -> Result<()> {
+        use arrow::array::{AsArray, Int64Array};
+        use arrow::datatypes::Int64Type;
+        use datafusion_common::DataFusionError;
+        use datafusion_execution::memory_pool::GreedyMemoryPool;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let (batches, rows) = (64, 1024);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        // Sorted by `a`, each batch with its own buffer: 512 KiB in all.
+        let input = (0..batches)
+            .map(|batch| {
+                let values = (batch * rows..(batch + 1) * rows).map(|v| v as i64);
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from_iter_values(values))],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let ordering: LexOrdering =
+            [PhysicalSortExpr::new_default(col("a", &schema)?)].into();
+        let source = TestMemoryExec::try_new(&[input], Arc::clone(&schema), None)?
+            .try_with_sort_information(vec![ordering.clone()])?;
+        let source: Arc<dyn ExecutionPlan> =
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(source)));
+        // sum(a) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND 1000000 FOLLOWING)
+        let sum = create_window_expr(
+            &WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+            "sum".to_string(),
+            &[col("a", &schema)?],
+            &[],
+            &ordering,
+            Arc::new(WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::CurrentRow,
+                WindowFrameBound::Following(ScalarValue::UInt64(Some(1_000_000))),
+            )),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let window = BoundedWindowAggExec::try_new(
+            vec![sum],
+            source,
+            InputOrderMode::Sorted,
+            false,
+        )?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_kib * 1024)))
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let output = collect(window.execute(0, context)?).await;
+        if !fits {
+            let err = output.expect_err("the held rows exceed the pool");
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "{err}"
+            );
+            assert!(
+                err.to_string().contains("BoundedWindowAggStream[0]"),
+                "{err}"
+            );
+            return Ok(());
+        }
+        let n = (batches * rows) as i64;
+        let sums = output?
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(1)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        let expected = (0..n)
+            .map(|i| n * (n - 1) / 2 - i * (i - 1) / 2)
+            .collect::<Vec<_>>();
+        assert_eq!(sums, expected);
+        Ok(())
+    }
+
     /// `lag` keeps the last rows of its partition: a slice that pins the view
     /// data buffers of every batch it came from, and that each new batch is
     /// concatenated onto. Unless the kept rows are compacted, the partition's
