@@ -448,6 +448,23 @@ select * from unsigned_bigint_test
 statement ok
 drop table unsigned_bigint_test
 
+# A derived table's VALUES are typed by their own rows, not by the INSERT target's columns
+statement ok
+create table nested_values_target (a int, b varchar)
+
+query I
+insert into nested_values_target select 1, v from (values ('x')) as t(v)
+----
+1
+
+query IT
+select * from nested_values_target
+----
+1 x
+
+statement ok
+drop table nested_values_target
+
 # Config reset
 
 # The SLT runner sets `target_partitions` to 4 instead of using the default, so
