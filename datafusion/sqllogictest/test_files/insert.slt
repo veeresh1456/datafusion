@@ -462,8 +462,10 @@ insert into nested_values_target with c(v) as (values ('y')) select 2, v from c
 ----
 1
 
+# `x IN (VALUES ...)` itself is not planned by DataFusion (a Values plan has no head output expression for the
+# IN rewrite), so the IN subquery reads its VALUES through a SELECT
 query I
-insert into nested_values_target select 3, 'z' where 'z' in (values ('z'))
+insert into nested_values_target select 3, 'z' where 'z' in (select v from (values ('z')) as t(v))
 ----
 1
 
