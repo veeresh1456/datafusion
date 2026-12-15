@@ -15,7 +15,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{Result, ScalarValue, Statistics, exec_err, internal_err};
+use datafusion_common::{DataFusionError, Result, ScalarValue, Statistics, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
 use datafusion_physical_expr::PhysicalExpr;
@@ -378,6 +378,19 @@ async fn execute_subqueries(
     Ok(())
 }
 
+/// A scalar subquery returned more than one row: its own type, so a caller
+/// can tell it from other errors (PostgreSQL's cardinality_violation, 21000).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoreThanOneRow;
+
+impl fmt::Display for MoreThanOneRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Scalar subquery returned more than one row")
+    }
+}
+
+impl std::error::Error for MoreThanOneRow {}
+
 /// Execute a single subquery plan and extract the scalar value.
 /// Returns NULL for 0 rows, the scalar value for exactly 1 row,
 /// or an error for >1 rows.
@@ -402,7 +415,7 @@ async fn execute_scalar_subquery(
             continue;
         }
         if result.is_some() || batch.num_rows() > 1 {
-            return exec_err!("Scalar subquery returned more than one row");
+            return Err(DataFusionError::External(Box::new(MoreThanOneRow)));
         }
         result = Some(ScalarValue::try_from_array(batch.column(0), 0)?);
     }

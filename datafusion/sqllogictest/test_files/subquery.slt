@@ -2511,15 +2511,15 @@ statement ok
 CREATE TABLE sq_empty(v INT) AS VALUES (1) LIMIT 0;
 
 # Scalar subquery returning multiple rows in SELECT position → error
-query error DataFusion error: Execution error: Scalar subquery returned more than one row
+query error DataFusion error: External error: Scalar subquery returned more than one row
 SELECT (SELECT v FROM sq_values);
 
 # Scalar subquery returning multiple rows in WHERE position → error
-query error DataFusion error: Execution error: Scalar subquery returned more than one row
+query error DataFusion error: External error: Scalar subquery returned more than one row
 SELECT x FROM sq_main WHERE x > (SELECT v FROM sq_values);
 
 # Scalar subquery returning multiple rows as a function argument → error
-query error DataFusion error: Execution error: Scalar subquery returned more than one row
+query error DataFusion error: External error: Scalar subquery returned more than one row
 SELECT x + (SELECT v FROM sq_values) FROM sq_main;
 
 # Scalar subquery returning exactly one row → success
@@ -2603,7 +2603,7 @@ SELECT (SELECT count(*) FROM sq_empty) IS NULL;
 false
 
 # Multiple scalar subqueries, one returns multiple rows → error
-query error DataFusion error: Execution error: Scalar subquery returned more than one row
+query error DataFusion error: External error: Scalar subquery returned more than one row
 SELECT (SELECT count(*) FROM sq_empty), (SELECT v FROM sq_values);
 
 #############
@@ -2846,7 +2846,7 @@ SELECT (SELECT DISTINCT 42 FROM (VALUES (1), (2), (3)) AS t(x));
 42
 
 # DISTINCT subquery returning multiple distinct values must error.
-query error DataFusion error: Execution error: Scalar subquery returned more than one row
+query error DataFusion error: External error: Scalar subquery returned more than one row
 SELECT (SELECT DISTINCT x FROM (VALUES (1), (2), (3)) AS t(x));
 
 # NULL comparison semantics through subquery boundary.
