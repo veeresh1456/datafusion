@@ -48,12 +48,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             return not_impl_err!("FETCH clause is not supported yet");
         }
 
+        // Only the statement's own VALUES are typed by an INSERT's or CREATE TABLE's target: a VALUES in a CTE, a
+        // subquery, a derived table or a set operation is typed by its own rows.
+        let target = planner_context.set_table_schema(None);
         let materialized_ctes = match with {
             Some(with) => self.plan_with_clause(with, planner_context)?,
             None => vec![],
         };
 
         let set_expr = *body;
+        if matches!(set_expr, SetExpr::Values(_)) {
+            planner_context.set_table_schema(target);
+        }
         let plan = match set_expr {
             SetExpr::Select(mut select) => {
                 let select_into = select.into.take();

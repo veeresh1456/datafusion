@@ -212,12 +212,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             TableFactor::Derived {
                 subquery, alias, ..
             } => {
-                // A derived table's VALUES are typed by their own rows: the schema of an INSERT's or CREATE
-                // TABLE's target types only the statement's own VALUES.
-                let target = planner_context.set_table_schema(None);
-                let logical_plan = self.query_to_plan(*subquery, planner_context);
-                planner_context.set_table_schema(target);
-                (logical_plan?, alias)
+                let logical_plan = self.query_to_plan(*subquery, planner_context)?;
+                (logical_plan, alias)
             }
             TableFactor::NestedJoin {
                 table_with_joins,

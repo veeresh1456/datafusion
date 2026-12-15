@@ -27,6 +27,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             )?;
         }
 
+        let target = planner_context.set_table_schema(None);
         let empty_schema = Arc::new(DFSchema::empty());
         let values = rows
             .into_iter()
@@ -49,7 +50,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let schema = planner_context.table_schema().unwrap_or(empty_schema);
+        let schema = target.unwrap_or(empty_schema);
         if schema.fields().is_empty() {
             LogicalPlanBuilder::values(values)?.build()
         } else {
