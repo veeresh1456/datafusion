@@ -6050,3 +6050,17 @@ physical_plan
 
 statement ok
 DROP TABLE group_by_duplicate_name;
+
+# ORDER BY a position naming an unaliased SELECT expression over a group key
+statement ok
+CREATE TABLE group_by_order_position (a INT) AS VALUES (2), (1), (2), (3);
+
+query II
+SELECT a + 1, count(*) FROM group_by_order_position GROUP BY a ORDER BY 1;
+----
+2 1
+3 2
+4 1
+
+statement ok
+DROP TABLE group_by_order_position;

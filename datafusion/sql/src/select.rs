@@ -1484,15 +1484,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             })
             .collect::<Result<Vec<SortExpr>>>()?;
 
+        // An ORDER BY position names a SELECT output column: its alias, or an unaliased expression's own name.
         let all_valid_exprs: Vec<Expr> = column_exprs_post_aggr
             .iter()
             .cloned()
-            .chain(select_exprs_post_aggr.iter().filter_map(|e| {
-                if let Expr::Alias(alias) = e {
+            .chain(select_exprs_post_aggr.iter().filter_map(|e| match e {
+                Expr::Alias(alias) => {
                     Some(Expr::Column(Column::new_unqualified(alias.name.clone())))
-                } else {
-                    None
                 }
+                Expr::Column(_) => None,
+                e => Some(Expr::Column(Column::new_unqualified(
+                    e.schema_name().to_string(),
+                ))),
             }))
             .collect();
 
