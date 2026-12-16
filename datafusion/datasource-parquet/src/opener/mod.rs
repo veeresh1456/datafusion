@@ -6392,6 +6392,129 @@ mod test {
             assert!(within(&issued[2], &row_group(&metadata, 2)), "{issued:?}");
         }
 
+        /// Why required: a dynamic filter that prunes every row group left
+        /// while the next one is being read ahead (a TopK's bound reaching a
+        /// file's last row groups) must end the scan with the rows read, not
+        /// with an error: the decoder still holds the pruned row groups, and
+        /// the plan has none.
+        #[tokio::test]
+        async fn a_read_ahead_that_prunes_every_row_group_left_ends_the_scan() {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (schema, file, _) = three_row_groups(&store).await;
+            let requests = Requests::default();
+            let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>],
+                logical2physical(&col("a").gt(lit(0)), &schema),
+            ));
+            let morselizer = morselizer(&store, Arc::clone(&schema), &requests, None)
+                .with_predicate(Arc::clone(&dynamic) as Arc<dyn PhysicalExpr>)
+                .build();
+
+            let mut stream = open_file(&morselizer, file).await.unwrap();
+            let first = stream.next().await.unwrap().unwrap();
+            // Row group 1 (4-6) still matches at its turn; row group 2 (7-9)
+            // is pruned while row group 1's reader is handed out.
+            dynamic
+                .update(logical2physical(&col("a").lt_eq(lit(6)), &schema))
+                .unwrap();
+            let mut values = first
+                .column(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .to_vec();
+            let rest = stream.try_collect::<Vec<_>>().await.unwrap();
+            values.extend(
+                rest.iter().flat_map(|b| {
+                    b.column(0).as_primitive::<Int32Type>().values().to_vec()
+                }),
+            );
+
+            assert_eq!(values, (1..=6).collect::<Vec<_>>());
+            let issued = requests.lock().unwrap().clone();
+            assert_eq!(issued.len(), 2, "requests issued: {issued:?}");
+        }
+
+        /// Why required: the read-ahead across files. Once a file's last
+        /// request is out, the partition's next file is planned and its first
+        /// request issued while the file still decodes, or a scan of many
+        /// small files (a MERGE's slices) waits a round trip per file. Two
+        /// files of one row group each, read by one partition's `FileStream`
+        /// in a task on the runtime's one worker, with nothing yielding.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+        async fn the_next_files_first_request_is_issued_while_a_file_decodes() {
+            use datafusion_datasource::file_groups::FileGroup;
+            use datafusion_datasource::source::DataSource;
+            use datafusion_execution::TaskContext;
+            use datafusion_execution::config::SessionConfig;
+            use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let mut files = Vec::new();
+            for (name, values) in [("f1.parquet", [1, 2, 3]), ("f2.parquet", [4, 5, 6])] {
+                let batch = record_batch!(("a", Int32, values.to_vec())).unwrap();
+                let len =
+                    write_parquet_batches(Arc::clone(&store), name, vec![batch], None)
+                        .await;
+                files.push(PartitionedFile::new(name.to_string(), len as u64));
+            }
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+            let requests = Requests::default();
+            let source = ParquetSource::new(Arc::clone(&schema))
+                .with_enable_page_index(false)
+                .with_parquet_file_reader_factory(Arc::new(Recording {
+                    store: Arc::clone(&store),
+                    requests: Arc::clone(&requests),
+                    refuse: None,
+                }));
+            let url = ObjectStoreUrl::parse("memory://").unwrap();
+            let config = FileScanConfigBuilder::new(url.clone(), Arc::new(source))
+                .with_file_group(FileGroup::new(files))
+                .build();
+            let runtime = RuntimeEnvBuilder::new().build_arc().unwrap();
+            runtime.register_object_store(url.as_ref(), Arc::clone(&store));
+            let ctx = Arc::new(
+                TaskContext::default()
+                    .with_runtime(runtime)
+                    .with_session_config(SessionConfig::new().with_batch_size(1)),
+            );
+
+            let issued_by_then = Arc::clone(&requests);
+            let scan = SpawnedTask::spawn(async move {
+                let mut stream = config.open(0, ctx).unwrap();
+                let mut values = Vec::new();
+                for _ in 0..2 {
+                    let batch = stream.next().await.unwrap().unwrap();
+                    values.extend(
+                        batch
+                            .column(0)
+                            .as_primitive::<Int32Type>()
+                            .values()
+                            .iter()
+                            .copied(),
+                    );
+                }
+                // File 1's last batch is not taken yet.
+                let issued = issued_by_then.lock().unwrap().len();
+                while let Some(batch) = stream.next().await {
+                    let batch = batch.unwrap();
+                    values.extend(
+                        batch
+                            .column(0)
+                            .as_primitive::<Int32Type>()
+                            .values()
+                            .iter()
+                            .copied(),
+                    );
+                }
+                (issued, values)
+            });
+            let (issued, values) = scan.join().await.unwrap();
+
+            assert_eq!(issued, 2, "file 2's first request was not issued");
+            assert_eq!(values, (1..=6).collect::<Vec<_>>());
+        }
+
         /// Why required: memory. A read-ahead the query's memory pool refuses
         /// must cost nothing but its own fetch: the scan returns every row and
         /// raises no error, as it would without read-ahead, because the

@@ -999,12 +999,12 @@ mod tests {
     }
 
     /// Verifies that once a morsel's stream reports it has issued its last
-    /// read, the next two files are planned while that stream still yields
-    /// batches, so their first reads overlap its decoding; that a third waits
+    /// read, the next file is planned while that stream still yields batches,
+    /// so its first read overlaps that decoding; that the file after it waits
     /// for a stream that has issued its last read; and that the batches still
     /// come out in file order.
     #[tokio::test]
-    async fn morsel_reads_issued_plans_the_next_two_files_ahead() -> Result<()> {
+    async fn morsel_reads_issued_plans_the_next_file_ahead() -> Result<()> {
         let file = |name: &str, morsel: MockPlanBuilder| {
             MockPlanner::builder(name).add_plan(morsel).return_none()
         };
@@ -1021,10 +1021,6 @@ mod tests {
             .with_file(file(
                 "file3.parquet",
                 MockPlanBuilder::new().with_morsel(MorselId(12), 44),
-            ))
-            .with_file(file(
-                "file4.parquet",
-                MockPlanBuilder::new().with_morsel(MorselId(13), 45),
             ));
 
         insta::assert_snapshot!(test.run().await.unwrap(), @r"
@@ -1033,7 +1029,6 @@ mod tests {
         Batch: 42
         Batch: 43
         Batch: 44
-        Batch: 45
         Done
         ----- File Stream Events -----
         morselize_file: file1.parquet
@@ -1045,26 +1040,19 @@ mod tests {
         planner_created: file2.parquet
         planner_called: file2.parquet
         morsel_produced: file2.parquet, MorselId(11)
-        morselize_file: file3.parquet
-        planner_created: file3.parquet
-        planner_called: file3.parquet
-        morsel_produced: file3.parquet, MorselId(12)
         morsel_stream_batch_produced: MorselId(10), BatchId(41)
         morsel_stream_batch_produced: MorselId(10), BatchId(42)
         morsel_stream_finished: MorselId(10)
         morsel_stream_started: MorselId(11)
         morsel_stream_batch_produced: MorselId(11), BatchId(43)
         morsel_stream_finished: MorselId(11)
+        morselize_file: file3.parquet
+        planner_created: file3.parquet
+        planner_called: file3.parquet
+        morsel_produced: file3.parquet, MorselId(12)
         morsel_stream_started: MorselId(12)
         morsel_stream_batch_produced: MorselId(12), BatchId(44)
         morsel_stream_finished: MorselId(12)
-        morselize_file: file4.parquet
-        planner_created: file4.parquet
-        planner_called: file4.parquet
-        morsel_produced: file4.parquet, MorselId(13)
-        morsel_stream_started: MorselId(13)
-        morsel_stream_batch_produced: MorselId(13), BatchId(45)
-        morsel_stream_finished: MorselId(13)
         ");
 
         Ok(())

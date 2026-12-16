@@ -19,10 +19,12 @@ use futures::{FutureExt as _, StreamExt as _};
 use super::work_source::WorkSource;
 use super::{FileStreamMetrics, OnError};
 
-/// The most files a partition plans ahead of the one it decodes. Peer: Velox's
-/// `max_split_preload_per_driver`, 2
+/// The most files a partition plans ahead of the one it decodes: Velox's
+/// `max_split_preload_per_driver` set to 1 (its default is 2), with one row
+/// group ahead within a file, Velox's `prefetch-rowgroups` 1
 /// (<https://github.com/facebookincubator/velox/blob/main/velox/docs/configs.rst>).
-const FILES_AHEAD: usize = 2;
+/// One file ahead holds half the pages two do.
+const FILES_AHEAD: usize = 1;
 
 /// State [`FileStreamState::Scan`].
 ///
@@ -38,7 +40,7 @@ const FILES_AHEAD: usize = 2;
 /// single planner I/O outstanding at any time. Planning waits for the active
 /// reader to end, unless the reader reports that it has issued its last read
 /// ([`Morsel::reads_issued`]): then up to [`FILES_AHEAD`] next files are
-/// planned while the reader still decodes, one after another, and their
+/// planned while the reader still decodes, one after another, and the
 /// morsels' first reads are driven meanwhile ([`Morsel::poll_read_ahead`]), so
 /// they overlap that decoding. A scan with a limit never plans ahead.
 ///

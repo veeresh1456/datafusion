@@ -580,6 +580,13 @@ impl PushDecoderStreamState {
             .as_ref()
             .expect("decoder present")
             .is_at_row_group_boundary();
+        // Pruning emptied the plan before, while reading ahead. With a pruner
+        // there is no row selection, so `rg_plan` is exactly what is left to
+        // read: the stream is done, and the decoder's frontier, which still
+        // holds the pruned row groups, must not be synced against it.
+        if at_boundary && self.rg_plan.is_empty() && self.row_group_pruner.is_some() {
+            return Ok(true);
+        }
         // Keep `rg_plan.front()` aligned with the row group the decoder will
         // actually emit next: arrow-rs silently finishes row groups whose
         // post-predicate selection is empty without handing back a reader, so
@@ -593,10 +600,6 @@ impl PushDecoderStreamState {
             && (self.row_group_pruner.is_some() || self.row_filter_context.is_some())
         {
             self.sync_rg_plan_to_decoder_frontier()?;
-        }
-        // Pruning emptied the plan before, while reading ahead.
-        if at_boundary && self.rg_plan.is_empty() && self.row_group_pruner.is_some() {
-            return Ok(true);
         }
         if at_boundary && !self.rg_plan.is_empty() {
             let pruned_count = self.prune_boundary_row_groups();
