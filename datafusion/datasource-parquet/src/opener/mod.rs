@@ -19,6 +19,7 @@ use crate::push_decoder::{
     DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, RgPlanEntry,
     RowFilterContext, RowGroupPruner,
 };
+use crate::read_ahead::Fetcher;
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
 use crate::{
     BloomFilterStatistics, Int96Coercer, ParquetAccessPlan, ParquetFileMetrics,
@@ -27,7 +28,9 @@ use crate::{
 };
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
-use datafusion_datasource::morsel::{Morsel, MorselPlan, MorselPlanner, Morselizer};
+use datafusion_datasource::morsel::{
+    Morsel, MorselPlan, MorselPlanner, Morselizer, ReadsIssued,
+};
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr_adapter::rewrite::rewrite_input_file_name_in_projection;
 use datafusion_physical_expr_adapter::{
@@ -394,7 +397,7 @@ enum ParquetOpenState {
     /// TODO: split state as this currently does both I/O and CPU work.
     BuildStream(Box<RowGroupsPrunedParquetOpen>),
     /// Terminal state: the final opened stream is ready to return.
-    Ready(BoxStream<'static, Result<RecordBatch>>),
+    Ready(ParquetStreamMorsel),
     /// Terminal state: reading complete
     Done,
 }
@@ -692,7 +695,7 @@ impl ParquetOpenState {
             ParquetOpenState::BuildStream(prepared) => {
                 Ok(ParquetOpenState::Ready(prepared.build_stream()?))
             }
-            ParquetOpenState::Ready(stream) => Ok(ParquetOpenState::Ready(stream)),
+            ParquetOpenState::Ready(morsel) => Ok(ParquetOpenState::Ready(morsel)),
             ParquetOpenState::Done => {
                 panic!("ParquetOpenFuture polled after completion");
             }
@@ -703,12 +706,8 @@ impl ParquetOpenState {
 /// Implements the Morsel API
 struct ParquetStreamMorsel {
     stream: BoxStream<'static, Result<RecordBatch>>,
-}
-
-impl ParquetStreamMorsel {
-    fn new(stream: BoxStream<'static, Result<RecordBatch>>) -> Self {
-        Self { stream }
-    }
+    /// Set once the stream has issued its last read, when it reads ahead.
+    reads_issued: Option<ReadsIssued>,
 }
 
 impl fmt::Debug for ParquetStreamMorsel {
@@ -721,6 +720,10 @@ impl fmt::Debug for ParquetStreamMorsel {
 impl Morsel for ParquetStreamMorsel {
     fn into_stream(self: Box<Self>) -> BoxStream<'static, Result<RecordBatch>> {
         self.stream
+    }
+
+    fn reads_issued(&self) -> Option<ReadsIssued> {
+        self.reads_issued.clone()
     }
 }
 
@@ -808,9 +811,8 @@ impl MorselPlanner for ParquetMorselPlanner {
                     )))
                 })))
             }
-            ParquetOpenState::Ready(stream) => {
-                let morsels: Vec<Box<dyn Morsel>> =
-                    vec![Box::new(ParquetStreamMorsel::new(stream))];
+            ParquetOpenState::Ready(morsel) => {
+                let morsels: Vec<Box<dyn Morsel>> = vec![Box::new(morsel)];
                 Ok(Some(MorselPlan::new().with_morsels(morsels)))
             }
             ParquetOpenState::Done => Ok(None),
@@ -1611,7 +1613,7 @@ impl BloomFiltersLoadedParquetOpen {
 
 impl RowGroupsPrunedParquetOpen {
     /// Build the final parquet stream once all pruning work is complete.
-    fn build_stream(self) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    fn build_stream(self) -> Result<ParquetStreamMorsel> {
         let RowGroupsPrunedParquetOpen {
             prepared,
             mut row_groups,
@@ -1894,11 +1896,23 @@ impl RowGroupsPrunedParquetOpen {
             .file_metrics
             .row_groups_pruned_dynamic_filter
             .clone();
-        let stream = PushDecoderStreamState {
+        // Read ahead only where every request the decoder makes is needed: a
+        // limit may be met by the rows already read, and a dynamic filter
+        // still being built may prune the next row group or file.
+        let watching = prepared.predicate.as_ref().is_some_and(|predicate| {
+            matches!(
+                DynamicFilterTracking::classify(predicate),
+                DynamicFilterTracking::Watching(_)
+            )
+        });
+        let reads_issued =
+            (prepared.limit.is_none() && !watching).then(ReadsIssued::default);
+        let mut state = PushDecoderStreamState {
             decoder: Some(decoder),
             active_reader: None,
+            queued_reader: None,
             rg_plan,
-            reader: prepared.async_file_reader,
+            fetcher: Fetcher::new(prepared.async_file_reader, reads_issued.clone()),
             decoder_projection,
             arrow_reader_metrics,
             predicate_cache_inner_records,
@@ -1910,25 +1924,30 @@ impl RowGroupsPrunedParquetOpen {
             filter_installed,
             row_filter_skipped_fully_matched,
             byte_progress,
-        }
-        .into_stream();
+        };
+        // The first request starts now, so a file planned while the
+        // partition's previous one decodes has its first bytes in flight.
+        state.read_ahead()?;
+        let stream = state.into_stream();
 
         // Wrap the stream so a dynamic filter can stop the file scan early, but
         // only when the pruner is still watching a filter that can change
         // mid-scan. For a static (or already-complete) predicate the up-front
         // `prune_file` check already captured everything that can be pruned, so
         // per-batch re-checking would only add overhead.
-        match prepared.file_pruner {
-            Some(file_pruner) if file_pruner.is_watching() => {
-                Ok(EarlyStoppingStream::new(
-                    stream,
-                    file_pruner,
-                    files_ranges_pruned_statistics,
-                )
-                .boxed())
-            }
-            _ => Ok(stream),
-        }
+        let stream = match prepared.file_pruner {
+            Some(file_pruner) if file_pruner.is_watching() => EarlyStoppingStream::new(
+                stream,
+                file_pruner,
+                files_ranges_pruned_statistics,
+            )
+            .boxed(),
+            _ => stream,
+        };
+        Ok(ParquetStreamMorsel {
+            stream,
+            reads_issued,
+        })
     }
 }
 
@@ -6119,5 +6138,216 @@ mod test {
             batches[0].schema().field(0).data_type(),
             &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary))
         );
+    }
+
+    /// The scan reads the decoder's next request ahead while a row group
+    /// decodes (`crate::read_ahead`).
+    mod read_ahead {
+        use super::*;
+        use bytes::Bytes;
+        use futures::FutureExt;
+        use futures::future::BoxFuture;
+        use parquet::arrow::arrow_reader::ArrowReaderOptions;
+        use parquet::arrow::async_reader::AsyncFileReader;
+        use parquet::errors::ParquetError;
+        use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
+        use std::ops::Range;
+        use std::sync::Mutex;
+
+        type Requests = Arc<Mutex<Vec<Vec<Range<u64>>>>>;
+
+        /// DataFusion's default reader, recording each data request in the
+        /// order it is issued. The request numbered `refuse` fails as a read
+        /// whose memory reservation the pool refused.
+        #[derive(Debug)]
+        struct Recording {
+            store: Arc<dyn ObjectStore>,
+            requests: Requests,
+            refuse: Option<usize>,
+        }
+
+        impl ParquetFileReaderFactory for Recording {
+            fn create_reader(
+                &self,
+                partition_index: usize,
+                partitioned_file: PartitionedFile,
+                metadata_size_hint: Option<usize>,
+                metrics: &ExecutionPlanMetricsSet,
+            ) -> Result<Box<dyn AsyncFileReader + Send>> {
+                let inner = DefaultParquetFileReaderFactory::new(Arc::clone(&self.store))
+                    .create_reader(
+                        partition_index,
+                        partitioned_file,
+                        metadata_size_hint,
+                        metrics,
+                    )?;
+                Ok(Box::new(RecordingReader {
+                    inner,
+                    requests: Arc::clone(&self.requests),
+                    refuse: self.refuse,
+                }))
+            }
+        }
+
+        struct RecordingReader {
+            inner: Box<dyn AsyncFileReader + Send>,
+            requests: Requests,
+            refuse: Option<usize>,
+        }
+
+        impl AsyncFileReader for RecordingReader {
+            fn get_bytes(
+                &mut self,
+                range: Range<u64>,
+            ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+                self.inner.get_bytes(range)
+            }
+
+            fn get_byte_ranges(
+                &mut self,
+                ranges: Vec<Range<u64>>,
+            ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>> {
+                let number = {
+                    let mut requests = self.requests.lock().unwrap();
+                    requests.push(ranges.clone());
+                    requests.len() - 1
+                };
+                if self.refuse == Some(number) {
+                    let refused = DataFusionError::ResourcesExhausted(
+                        "the memory pool refused the read".to_string(),
+                    );
+                    let error = ParquetError::External(Box::new(refused));
+                    return futures::future::ready(Err(error)).boxed();
+                }
+                self.inner.get_byte_ranges(ranges)
+            }
+
+            fn get_metadata<'a>(
+                &'a mut self,
+                options: Option<&'a ArrowReaderOptions>,
+            ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>>
+            {
+                self.inner.get_metadata(options)
+            }
+        }
+
+        /// A file of three row groups of three rows, 1 to 9, and its metadata.
+        async fn three_row_groups(
+            store: &Arc<dyn ObjectStore>,
+        ) -> (SchemaRef, PartitionedFile, ParquetMetaData) {
+            let batches = (0..3)
+                .map(|rg| {
+                    let values: Vec<i32> = (1..=3).map(|v| rg * 3 + v).collect();
+                    record_batch!(("a", Int32, values)).unwrap()
+                })
+                .collect::<Vec<_>>();
+            let schema = batches[0].schema();
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(3))
+                .build();
+            let len = write_parquet_batches(
+                Arc::clone(store),
+                "ra.parquet",
+                batches,
+                Some(props),
+            )
+            .await;
+            let data = store
+                .get(&Path::from("ra.parquet"))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let metadata = ParquetMetaDataReader::new()
+                .parse_and_finish(&data)
+                .unwrap();
+            assert_eq!(metadata.num_row_groups(), 3);
+            let file = PartitionedFile::new("ra.parquet".to_string(), len as u64);
+            (schema, file, metadata)
+        }
+
+        /// A scan of `schema`'s column through `Recording`, one row a batch.
+        fn morselizer(
+            store: &Arc<dyn ObjectStore>,
+            schema: SchemaRef,
+            requests: &Requests,
+            refuse: Option<usize>,
+        ) -> ParquetMorselizer {
+            let mut builder = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(store))
+                .with_schema(schema)
+                .with_projection_indices(&[0])
+                .with_parquet_file_reader_factory(Arc::new(Recording {
+                    store: Arc::clone(store),
+                    requests: Arc::clone(requests),
+                    refuse,
+                }));
+            builder.batch_size = 1;
+            builder.build()
+        }
+
+        /// Why required: the read-ahead's purpose. While a row group's batches
+        /// are still being taken, the decoder's request for the next row group
+        /// must already be issued; otherwise a scan on object storage waits a
+        /// round trip for every row group, after decoding the one before.
+        #[tokio::test]
+        async fn the_next_row_groups_request_is_issued_while_a_row_group_decodes() {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (schema, file, metadata) = three_row_groups(&store).await;
+            let requests = Requests::default();
+            let morselizer = morselizer(&store, schema, &requests, None);
+
+            let mut stream = open_file(&morselizer, file).await.unwrap();
+            let first = stream.next().await.unwrap().unwrap();
+            assert_eq!(first.num_rows(), 1, "row group 0 still has rows to decode");
+            // On this single-threaded runtime the read-ahead's task runs only
+            // once the test yields.
+            tokio::task::yield_now().await;
+
+            let issued = requests.lock().unwrap().clone();
+            let row_group = |i: usize| {
+                let (start, len) = metadata.row_group(i).column(0).byte_range();
+                start..start + len
+            };
+            let within = |request: &[Range<u64>], rg: &Range<u64>| {
+                request
+                    .iter()
+                    .all(|r| rg.start <= r.start && r.end <= rg.end)
+            };
+            assert_eq!(issued.len(), 2, "requests issued: {issued:?}");
+            assert!(within(&issued[0], &row_group(0)), "{issued:?}");
+            assert!(within(&issued[1], &row_group(1)), "{issued:?}");
+
+            let mut values = first
+                .column(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .to_vec();
+            values.extend(collect_int32_values(stream).await);
+            assert_eq!(values, (1..=9).collect::<Vec<_>>());
+        }
+
+        /// Why required: memory. A read-ahead the query's memory pool refuses
+        /// must cost nothing but its own fetch: the scan returns every row and
+        /// raises no error, as it would without read-ahead, because the
+        /// decoder's own request then fetches the same ranges.
+        #[tokio::test]
+        async fn a_refused_read_ahead_is_dropped_and_the_scan_returns_every_row() {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (schema, file, _) = three_row_groups(&store).await;
+            let requests = Requests::default();
+            // Request 0 is row group 0's; request 1, row group 1's, read ahead.
+            let morselizer = morselizer(&store, schema, &requests, Some(1));
+
+            let stream = open_file(&morselizer, file).await.unwrap();
+            let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+
+            let values: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<Int32Type>().values().to_vec())
+                .collect();
+            assert_eq!(values, (1..=9).collect::<Vec<_>>());
+        }
     }
 }

@@ -998,6 +998,108 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies that once a morsel's stream reports it has issued its last
+    /// read, the next file is planned while that stream still yields batches,
+    /// so the next file's first read overlaps its decoding, and that the
+    /// batches still come out in file order.
+    #[tokio::test]
+    async fn morsel_reads_issued_plans_the_next_file_ahead() -> Result<()> {
+        let test = FileStreamMorselTest::new()
+            .with_file(
+                MockPlanner::builder("file1.parquet")
+                    .add_plan(
+                        MockPlanBuilder::new()
+                            .with_morsel_reads_issued(MorselId(10), vec![41, 42]),
+                    )
+                    .return_none(),
+            )
+            .with_file(
+                MockPlanner::builder("file2.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(11), 43))
+                    .return_none(),
+            );
+
+        insta::assert_snapshot!(test.run().await.unwrap(), @r"
+        ----- Output Stream -----
+        Batch: 41
+        Batch: 42
+        Batch: 43
+        Done
+        ----- File Stream Events -----
+        morselize_file: file1.parquet
+        planner_created: file1.parquet
+        planner_called: file1.parquet
+        morsel_produced: file1.parquet, MorselId(10)
+        morsel_stream_started: MorselId(10)
+        morselize_file: file2.parquet
+        planner_created: file2.parquet
+        planner_called: file2.parquet
+        morsel_produced: file2.parquet, MorselId(11)
+        morsel_stream_batch_produced: MorselId(10), BatchId(41)
+        morsel_stream_batch_produced: MorselId(10), BatchId(42)
+        morsel_stream_finished: MorselId(10)
+        morsel_stream_started: MorselId(11)
+        morsel_stream_batch_produced: MorselId(11), BatchId(43)
+        morsel_stream_finished: MorselId(11)
+        ");
+
+        Ok(())
+    }
+
+    /// Verifies that an error planning a file ahead is not raised while the
+    /// current file still has batches: the file is planned again in turn, and
+    /// only that planning's error ends the stream, after the current file's
+    /// batches (a limit above the scan might never reach it).
+    #[tokio::test]
+    async fn morsel_error_planning_ahead_is_raised_in_turn() -> Result<()> {
+        let test = FileStreamMorselTest::new()
+            .with_file(
+                MockPlanner::builder("file1.parquet")
+                    .add_plan(
+                        MockPlanBuilder::new()
+                            .with_morsel_reads_issued(MorselId(10), vec![41, 42]),
+                    )
+                    .return_none(),
+            )
+            .with_file(
+                MockPlanner::builder("file2.parquet").add_plan(
+                    PendingPlannerBuilder::new(IoFutureId(1))
+                        .with_error("io failed while opening file"),
+                ),
+            );
+
+        insta::assert_snapshot!(test.run().await.unwrap(), @r"
+        ----- Output Stream -----
+        Batch: 41
+        Batch: 42
+        Error: io failed while opening file
+        Done
+        ----- File Stream Events -----
+        morselize_file: file1.parquet
+        planner_created: file1.parquet
+        planner_called: file1.parquet
+        morsel_produced: file1.parquet, MorselId(10)
+        morsel_stream_started: MorselId(10)
+        morselize_file: file2.parquet
+        planner_created: file2.parquet
+        planner_called: file2.parquet
+        io_future_created: file2.parquet, IoFutureId(1)
+        io_future_polled: file2.parquet, IoFutureId(1)
+        io_future_errored: file2.parquet, IoFutureId(1), io failed while opening file
+        morsel_stream_batch_produced: MorselId(10), BatchId(41)
+        morsel_stream_batch_produced: MorselId(10), BatchId(42)
+        morsel_stream_finished: MorselId(10)
+        morselize_file: file2.parquet
+        planner_created: file2.parquet
+        planner_called: file2.parquet
+        io_future_created: file2.parquet, IoFutureId(1)
+        io_future_polled: file2.parquet, IoFutureId(1)
+        io_future_errored: file2.parquet, IoFutureId(1), io failed while opening file
+        ");
+
+        Ok(())
+    }
+
     /// Return a morsel test with two partitions:
     /// Partition 0: file1, file2, file3
     /// Partition 1: file4

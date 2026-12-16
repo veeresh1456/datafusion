@@ -21,6 +21,10 @@
 //!
 //! The opener constructs both halves and hands the state off to
 //! [`PushDecoderStreamState::into_stream`] for consumption.
+//!
+//! When the scan reads ahead, the stream asks the decoder for its next request
+//! as soon as it has a row group's reader, and the [`Fetcher`] fetches it while
+//! that reader decodes (see [`PushDecoderStreamState::read_ahead`]).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -36,7 +40,6 @@ use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ParquetRecordBatchReader, RowFilter, RowSelectionPolicy,
 };
-use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::push_decoder::{
     ParquetPushDecoder, ParquetPushDecoderBuilder, RowGroupSelection,
 };
@@ -51,6 +54,7 @@ use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use crate::ParquetFileMetrics;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
+use crate::read_ahead::Fetcher;
 use crate::row_filter::{
     PrebuiltRowFilterCandidate, prebuild_row_filter_candidates, row_filter_from_prebuilt,
 };
@@ -263,14 +267,18 @@ impl RowGroupPruner {
 /// State for a stream that decodes a single Parquet file using a push-based decoder.
 ///
 /// The [`transition`](Self::transition) method drives the decoder in a loop: it requests
-/// byte ranges from the [`AsyncFileReader`], pushes the fetched data into the
+/// byte ranges from the [`Fetcher`], pushes the fetched data into the
 /// [`ParquetPushDecoder`], and yields projected [`RecordBatch`]es until the file is
 /// fully consumed.
 pub(crate) struct PushDecoderStreamState {
     pub(crate) decoder: Option<ParquetPushDecoder>,
     pub(crate) active_reader: Option<ParquetRecordBatchReader>,
+    /// The next row group's reader, when the decoder handed it out without
+    /// requesting data while reading ahead. It follows `active_reader`.
+    pub(crate) queued_reader: Option<ParquetRecordBatchReader>,
     pub(crate) rg_plan: VecDeque<RgPlanEntry>,
-    pub(crate) reader: Box<dyn AsyncFileReader>,
+    /// The file's reader, and the request read ahead, if any.
+    pub(crate) fetcher: Fetcher,
     /// Per-file projection: the mask installed on every decoder and the
     /// per-batch transform applied by [`Self::project_batch`].
     pub(crate) decoder_projection: DecoderProjection,
@@ -414,7 +422,7 @@ impl PushDecoderStreamState {
     ///
     /// On each iteration the decoder is polled via [`ParquetPushDecoder::try_decode`]:
     /// - [`NeedsData`](DecodeResult::NeedsData) – the requested byte ranges are
-    ///   fetched from the [`AsyncFileReader`] and fed back into the decoder.
+    ///   fetched by the [`Fetcher`] and fed back into the decoder.
     /// - [`Data`](DecodeResult::Data) – a decoded batch is projected and returned.
     /// - [`Finished`](DecodeResult::Finished) – signals end-of-stream (`None`).
     ///
@@ -432,7 +440,16 @@ impl PushDecoderStreamState {
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
         let mut timer = elapsed_compute.timer();
         loop {
-            // Step 1: drain a batch from the active reader if any.
+            // Step 1: drain a batch from the active reader if any, then from
+            // the one queued while reading ahead.
+            if self.active_reader.is_none()
+                && let Some(queued) = self.queued_reader.take()
+            {
+                self.active_reader = Some(queued);
+                if let Err(e) = self.read_ahead() {
+                    return Some((Err(e), self));
+                }
+            }
             if let Some(reader) = self.active_reader.as_mut() {
                 match reader.next() {
                     Some(Ok(batch)) => {
@@ -447,52 +464,18 @@ impl PushDecoderStreamState {
                         // Reader exhausted: drop and fall through to per-RG
                         // boundary handling, then try_next_reader.
                         self.active_reader = None;
+                        if self.queued_reader.is_some() {
+                            continue;
+                        }
                     }
                 }
             }
 
-            // Step 2: when the decoder is sitting on a row-group boundary,
-            // scan the entire `rg_plan` and drop every RG the pruner proves
-            // cannot contribute — head, interior, and tail alike. Evaluating
-            // per-RG stats against the cached `PruningPredicate` is cheap;
-            // the expensive part is the `into_builder` rebuild, so we do at
-            // most one rebuild per boundary regardless of how many RGs were
-            // dropped. Buffered bytes for already-fetched RGs carry across
-            // the rebuild.
-            //
-            // `into_builder` errors out mid-row-group, so we gate the prune
-            // pass on `is_at_row_group_boundary()`. When the decoder is
-            // mid-RG (e.g. byte ranges have been pushed but no reader has
-            // been handed back yet), step 3 drives it forward and we get
-            // another chance at the next boundary — the pruner is stateful
-            // and idempotent, so deferring loses nothing.
-            let at_boundary = self
-                .decoder
-                .as_ref()
-                .expect("decoder present")
-                .is_at_row_group_boundary();
-            // Keep `rg_plan.front()` aligned with the row group the decoder will
-            // actually emit next: arrow-rs silently finishes row groups whose
-            // post-predicate selection is empty without handing back a reader, so
-            // without this sync `rg_plan` trails the decoder by one and a rebuild
-            // either re-reads an already-delivered row group (#24352) or toggles
-            // the per-RG filter for the wrong row group. Both the runtime pruner
-            // and the per-RG `RowFilter` toggle consume `rg_plan`, so sync when
-            // either is active; gating avoids the O(remaining row groups) cost of
-            // `peek_next_row_group()` on ordinary scans that never rebuild.
-            if at_boundary
-                && (self.row_group_pruner.is_some() || self.row_filter_context.is_some())
-                && let Err(e) = self.sync_rg_plan_to_decoder_frontier()
-            {
-                return Some((Err(e), self));
-            }
-            if at_boundary && !self.rg_plan.is_empty() {
-                let pruned_count = self.prune_boundary_row_groups();
-                match self.rebuild_decoder_at_boundary(pruned_count) {
-                    Ok(true) => return None,
-                    Ok(false) => {}
-                    Err(e) => return Some((Err(e), self)),
-                }
+            // Step 2: handle a row-group boundary (see `at_boundary`).
+            match self.at_boundary() {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(e) => return Some((Err(e), self)),
             }
 
             // Step 3: drive the decoder.
@@ -501,11 +484,7 @@ impl PushDecoderStreamState {
                 Ok(DecodeResult::NeedsData(ranges)) => {
                     // I/O, not compute.
                     timer.stop();
-                    let data = self
-                        .reader
-                        .get_byte_ranges(ranges.clone())
-                        .await
-                        .map_err(DataFusionError::from);
+                    let data = self.fetcher.fetch(ranges.clone()).await;
                     timer.restart();
                     match data {
                         Ok(data) => {
@@ -535,6 +514,9 @@ impl PushDecoderStreamState {
                         self.byte_progress.credit(entry.bytes);
                     }
                     self.active_reader = Some(reader);
+                    if let Err(e) = self.read_ahead() {
+                        return Some((Err(e), self));
+                    }
                 }
                 Ok(DecodeResult::Finished) => return None,
                 Err(e) => {
@@ -542,6 +524,94 @@ impl PushDecoderStreamState {
                 }
             }
         }
+    }
+
+    /// When the decoder is sitting on a row-group boundary, scan the entire
+    /// `rg_plan` and drop every RG the pruner proves cannot contribute — head,
+    /// interior, and tail alike. Evaluating per-RG stats against the cached
+    /// `PruningPredicate` is cheap; the expensive part is the `into_builder`
+    /// rebuild, so we do at most one rebuild per boundary regardless of how
+    /// many RGs were dropped. Buffered bytes for already-fetched RGs carry
+    /// across the rebuild. Returns `true` when the stream should finish.
+    ///
+    /// `into_builder` errors out mid-row-group, so the prune pass is gated on
+    /// `is_at_row_group_boundary()`. When the decoder is mid-RG (e.g. byte
+    /// ranges have been pushed but no reader has been handed back yet), step 3
+    /// drives it forward and we get another chance at the next boundary — the
+    /// pruner is stateful and idempotent, so deferring loses nothing.
+    fn at_boundary(&mut self) -> Result<bool> {
+        let at_boundary = self
+            .decoder
+            .as_ref()
+            .expect("decoder present")
+            .is_at_row_group_boundary();
+        // Keep `rg_plan.front()` aligned with the row group the decoder will
+        // actually emit next: arrow-rs silently finishes row groups whose
+        // post-predicate selection is empty without handing back a reader, so
+        // without this sync `rg_plan` trails the decoder by one and a rebuild
+        // either re-reads an already-delivered row group (#24352) or toggles
+        // the per-RG filter for the wrong row group. Both the runtime pruner
+        // and the per-RG `RowFilter` toggle consume `rg_plan`, so sync when
+        // either is active; gating avoids the O(remaining row groups) cost of
+        // `peek_next_row_group()` on ordinary scans that never rebuild.
+        if at_boundary
+            && (self.row_group_pruner.is_some() || self.row_filter_context.is_some())
+        {
+            self.sync_rg_plan_to_decoder_frontier()?;
+        }
+        if at_boundary && !self.rg_plan.is_empty() {
+            let pruned_count = self.prune_boundary_row_groups();
+            return self.rebuild_decoder_at_boundary(pruned_count);
+        }
+        Ok(false)
+    }
+
+    /// With a row group's reader just handed out, asks the decoder for its
+    /// next request and starts fetching it, so it is in flight while that
+    /// reader decodes. With a row filter, that request is the next row group's
+    /// filter columns, and its other columns wait for the filter's selection;
+    /// a row group statistics prove fully matched has no filter, so its
+    /// request is all its projected columns. A request needing no data hands
+    /// out the next reader at once, which is queued.
+    ///
+    /// The next row group's boundary work is done now rather than once the
+    /// reader is drained, with the same result: a scan that reads ahead has no
+    /// row-group pruner (its predicate watches no dynamic filter), so that
+    /// work is the plan sync and the filter toggle, which follow the plan
+    /// alone. Once the decoder has nothing left to request, the `FileStream`
+    /// is told it may plan the partition's next file.
+    pub(crate) fn read_ahead(&mut self) -> Result<()> {
+        if !self.fetcher.reads_ahead() || self.queued_reader.is_some() {
+            return Ok(());
+        }
+        if !self
+            .decoder
+            .as_ref()
+            .is_some_and(ParquetPushDecoder::is_at_row_group_boundary)
+        {
+            return Ok(());
+        }
+        if self.row_filter_context.is_some() {
+            self.sync_rg_plan_to_decoder_frontier()?;
+        }
+        if !self.rg_plan.is_empty() {
+            // Without pruning, a non-empty plan is never emptied here.
+            self.rebuild_decoder_at_boundary(0)?;
+        }
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Ok(());
+        };
+        match decoder.try_next_reader()? {
+            DecodeResult::NeedsData(ranges) => self.fetcher.start(ranges),
+            DecodeResult::Data(reader) => {
+                if let Some(entry) = self.rg_plan.pop_front() {
+                    self.byte_progress.credit(entry.bytes);
+                }
+                self.queued_reader = Some(reader);
+            }
+            DecodeResult::Finished => self.fetcher.issued_all(),
+        }
+        Ok(())
     }
 
     /// Keep `rg_plan.front()` aligned with the row group the decoder will emit

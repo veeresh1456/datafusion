@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use crate::PartitionedFile;
-use crate::morsel::{Morsel, MorselPlan, MorselPlanner, Morselizer};
+use crate::morsel::{Morsel, MorselPlan, MorselPlanner, Morselizer, ReadsIssued};
 use arrow::array::{Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
@@ -220,6 +220,8 @@ enum PlannerStep {
 struct MockMorselSpec {
     morsel_id: MorselId,
     batch_ids: Vec<i32>,
+    /// Whether the morsel reports it has issued its last read from the start.
+    reads_issued: bool,
 }
 
 /// One pending planner I/O future returned from a planning step.
@@ -249,6 +251,7 @@ impl MockPlanBuilder {
         self.morsels.push(MockMorselSpec {
             morsel_id,
             batch_ids: vec![batch_id],
+            reads_issued: false,
         });
         self
     }
@@ -262,6 +265,22 @@ impl MockPlanBuilder {
         self.morsels.push(MockMorselSpec {
             morsel_id,
             batch_ids,
+            reads_issued: false,
+        });
+        self
+    }
+
+    /// Adds a morsel whose stream reports from the start that it has issued
+    /// its last read, so the `FileStream` may plan the next file while it runs.
+    pub(crate) fn with_morsel_reads_issued(
+        mut self,
+        morsel_id: MorselId,
+        batch_ids: Vec<i32>,
+    ) -> Self {
+        self.morsels.push(MockMorselSpec {
+            morsel_id,
+            batch_ids,
+            reads_issued: true,
         });
         self
     }
@@ -531,17 +550,21 @@ impl MorselPlanner for MockMorselPlanner {
                 for MockMorselSpec {
                     morsel_id,
                     batch_ids,
+                    reads_issued,
                 } in morsels
                 {
                     observer.push(MorselEvent::MorselProduced {
                         planner_name: planner_name.clone(),
                         morsel_id,
                     });
-                    ready_morsels.push(Box::new(MockMorsel::new(
-                        observer.clone(),
-                        morsel_id,
-                        batch_ids,
-                    )) as Box<dyn Morsel>);
+                    let mut morsel =
+                        MockMorsel::new(observer.clone(), morsel_id, batch_ids);
+                    if reads_issued {
+                        let issued = ReadsIssued::default();
+                        issued.set();
+                        morsel.reads_issued = Some(issued);
+                    }
+                    ready_morsels.push(Box::new(morsel) as Box<dyn Morsel>);
                 }
 
                 let mut planners = child_planners(observer.clone(), ready_planners);
@@ -602,6 +625,7 @@ pub(crate) struct MockMorsel {
     observer: MorselObserver,
     morsel_id: MorselId,
     batch_ids: Vec<i32>,
+    reads_issued: Option<ReadsIssued>,
 }
 
 impl MockMorsel {
@@ -611,6 +635,7 @@ impl MockMorsel {
             observer,
             morsel_id,
             batch_ids,
+            reads_issued: None,
         }
     }
 }
@@ -626,6 +651,10 @@ impl Morsel for MockMorsel {
             batch_ids: self.batch_ids.into(),
             finished: false,
         })
+    }
+
+    fn reads_issued(&self) -> Option<ReadsIssued> {
+        self.reads_issued.clone()
     }
 }
 

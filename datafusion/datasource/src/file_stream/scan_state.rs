@@ -6,7 +6,10 @@ use datafusion_common::internal_datafusion_err;
 use std::collections::VecDeque;
 use std::task::{Context, Poll};
 
-use crate::morsel::{Morsel, MorselPlanner, Morselizer, PendingMorselPlanner};
+use crate::PartitionedFile;
+use crate::morsel::{
+    Morsel, MorselPlanner, Morselizer, PendingMorselPlanner, ReadsIssued,
+};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_physical_plan::metrics::ScopedTimerGuard;
@@ -27,7 +30,11 @@ use super::{FileStreamMetrics, OnError};
 /// # I/O
 ///
 /// To avoid challenges controlling buffering, the ScanState only ever has a
-/// single I/O outstanding at any time.
+/// single planner I/O outstanding at any time. Planning waits for the active
+/// reader to end, unless the reader reports that it has issued its last read
+/// ([`Morsel::reads_issued`]): then the next file is planned while the reader
+/// still decodes, so its first read overlaps that decoding. A scan with a
+/// limit never plans ahead.
 ///
 /// # State Transitions
 ///
@@ -63,6 +70,15 @@ pub(super) struct ScanState {
     ready_morsels: VecDeque<Box<dyn Morsel>>,
     /// The active reader, if any.
     reader: Option<BoxStream<'static, Result<RecordBatch>>>,
+    /// Set by the active reader once it has issued its last read.
+    reads_issued: Option<ReadsIssued>,
+    /// The file being planned while the active reader still decodes. Every
+    /// planner, planner I/O and morsel queued meanwhile is this file's.
+    ahead: Option<PartitionedFile>,
+    /// A file whose planning ahead failed, planned again in turn: planning
+    /// ahead (a memory reservation refused while the active reader holds its
+    /// data, say) never fails the scan where planning in turn would not.
+    replan: Option<PartitionedFile>,
     /// The single planner currently blocked on I/O, if any.
     ///
     /// Once the I/O completes, yields the next planner and is pushed back
@@ -88,6 +104,9 @@ impl ScanState {
             ready_planners: Default::default(),
             ready_morsels: Default::default(),
             reader: None,
+            reads_issued: None,
+            ahead: None,
+            replan: None,
             pending_planner: None,
             metrics,
         }
@@ -126,6 +145,10 @@ impl ScanState {
                 Poll::Ready(Ok(planner)) => {
                     self.ready_planners.push_back(planner);
                 }
+                // IO Error while planning ahead: plan the file again in turn
+                Poll::Ready(Err(_)) if self.ahead.is_some() => {
+                    self.drop_ahead();
+                }
                 // IO Error
                 Poll::Ready(Err(err)) => {
                     self.metrics.file_open_errors.add(1);
@@ -139,6 +162,14 @@ impl ScanState {
                     };
                 }
             }
+        }
+
+        // Plan the next file while the active reader decodes, once it has
+        // issued its last read.
+        if self.reader.is_some()
+            && let Some(planned) = self.plan_ahead()
+        {
+            return planned;
         }
 
         // Next try and get the next batch from the active reader, if any.
@@ -177,7 +208,7 @@ impl ScanState {
                     };
                 }
                 Poll::Ready(Some(Err(err))) => {
-                    self.reader = None;
+                    self.end_reader();
                     self.metrics.file_scan_errors.add(1);
                     self.metrics.time_scanning_until_data.stop();
                     self.metrics.time_scanning_total.stop();
@@ -190,7 +221,7 @@ impl ScanState {
                     };
                 }
                 Poll::Ready(None) => {
-                    self.reader = None;
+                    self.end_reader();
                     self.metrics.files_processed.add(1);
                     self.metrics.time_scanning_until_data.stop();
                     self.metrics.time_scanning_total.stop();
@@ -204,6 +235,7 @@ impl ScanState {
             self.metrics.time_opening.stop();
             self.metrics.time_scanning_until_data.start();
             self.metrics.time_scanning_total.start();
+            self.reads_issued = morsel.reads_issued();
             self.reader = Some(morsel.into_stream());
             return ScanAndReturn::Continue;
         }
@@ -253,7 +285,8 @@ impl ScanState {
         }
 
         // No outstanding work remains, so begin planning the next unopened file.
-        let Some(part_file) = self.work_source.pop_front() else {
+        let next = self.replan.take().or_else(|| self.work_source.pop_front());
+        let Some(part_file) = next else {
             return ScanAndReturn::Done(None);
         };
 
@@ -274,6 +307,79 @@ impl ScanState {
                 OnError::Fail => ScanAndReturn::Error(err),
             },
         }
+    }
+}
+
+impl ScanState {
+    /// While the active reader decodes, once it has issued its last read,
+    /// plans the partition's next file one step, so that file's first read is
+    /// in flight when the reader ends. `None` when there is nothing to plan
+    /// ahead.
+    fn plan_ahead(&mut self) -> Option<ScanAndReturn> {
+        if !self.ready_morsels.is_empty() || self.pending_planner.is_some() {
+            return None;
+        }
+        if self.ahead.is_some() {
+            let planner = self.ready_planners.pop_front()?;
+            match planner.plan() {
+                Ok(Some(mut plan)) => {
+                    self.ready_morsels.extend(plan.take_morsels());
+                    self.ready_planners.extend(plan.take_ready_planners());
+                    self.pending_planner = plan.take_pending_planner();
+                }
+                // Nothing to read in it, so the file after it may be planned.
+                Ok(None) => {
+                    self.metrics.files_processed.add(1);
+                    self.metrics.time_opening.stop();
+                    self.ahead = None;
+                }
+                Err(_) => self.drop_ahead(),
+            }
+            return Some(ScanAndReturn::Continue);
+        }
+        let issued = self.reads_issued.as_ref().is_some_and(ReadsIssued::is_set);
+        if !issued
+            || self.remain.is_some()
+            || self.replan.is_some()
+            || !self.ready_planners.is_empty()
+        {
+            return None;
+        }
+        let Some(part_file) = self.work_source.pop_front() else {
+            // No file is left: stop looking for one.
+            self.reads_issued = None;
+            return None;
+        };
+        self.metrics.time_opening.start();
+        match self.morselizer.plan_file(part_file.clone()) {
+            Ok(planner) => {
+                self.metrics.files_opened.add(1);
+                self.ready_planners.push_back(planner);
+                self.ahead = Some(part_file);
+            }
+            Err(_) => {
+                self.metrics.time_opening.stop();
+                self.replan = Some(part_file);
+            }
+        }
+        Some(ScanAndReturn::Continue)
+    }
+
+    /// Drops the planning of the file opened ahead after an error, so it is
+    /// planned again in turn and its error, if any, is raised from there.
+    fn drop_ahead(&mut self) {
+        self.metrics.time_opening.stop();
+        self.ready_planners.clear();
+        self.ready_morsels.clear();
+        self.pending_planner = None;
+        self.replan = self.ahead.take();
+    }
+
+    /// The active reader is done: planning continues in turn.
+    fn end_reader(&mut self) {
+        self.reader = None;
+        self.reads_issued = None;
+        self.ahead = None;
     }
 }
 

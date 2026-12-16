@@ -26,6 +26,8 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use std::fmt::Debug;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 /// A Morsel of work ready to resolve to a stream of [`RecordBatch`]es.
@@ -39,6 +41,33 @@ pub trait Morsel: Send + Debug {
     /// Note: This may do CPU work to decode already-loaded data, but should not
     /// do any I/O work such as reading from the file.
     fn into_stream(self: Box<Self>) -> BoxStream<'static, Result<RecordBatch>>;
+
+    /// A flag this morsel's stream sets once it has issued the last read it
+    /// will make, while it may still be decoding.
+    ///
+    /// Once it is set, the `FileStream` plans the partition's next file, so
+    /// that file's first read overlaps the end of this stream's decoding.
+    /// `None` (the default): the next file is planned when this stream ends.
+    fn reads_issued(&self) -> Option<ReadsIssued> {
+        None
+    }
+}
+
+/// Set by a morsel's stream once it has issued its last read. See
+/// [`Morsel::reads_issued`].
+#[derive(Debug, Clone, Default)]
+pub struct ReadsIssued(Arc<AtomicBool>);
+
+impl ReadsIssued {
+    /// Mark that the stream will issue no more reads.
+    pub fn set(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Whether the stream has issued its last read.
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// A Morselizer takes a single [`PartitionedFile`] and creates the initial planner
