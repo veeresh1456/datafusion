@@ -6229,7 +6229,7 @@ mod test {
                     requests.len() - 1
                 };
                 if self.refuse == Some(number) {
-                    let refused = DataFusionError::ResourcesExhausted(
+                    let refused = datafusion_common::DataFusionError::ResourcesExhausted(
                         "the memory pool refused the read".to_string(),
                     );
                     let error = ParquetError::External(Box::new(refused));
