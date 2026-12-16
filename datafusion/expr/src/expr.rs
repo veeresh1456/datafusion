@@ -1682,15 +1682,6 @@ impl Expr {
                 spans: _,
             }) => (relation.clone(), name.clone()),
             Expr::Alias(Alias { relation, name, .. }) => (relation.clone(), name.clone()),
-            // A scalar subquery is named after its value, under the value's
-            // qualifier: unqualified, its name would clash with an outer
-            // column of the same name (`SELECT o.a, (SELECT s.a FROM s)`).
-            Expr::ScalarSubquery(Subquery { subquery, .. }) => {
-                match subquery.schema().iter().next() {
-                    Some((relation, field)) => (relation.cloned(), field.name().clone()),
-                    None => (None, self.schema_name().to_string()),
-                }
-            }
             _ => (None, self.schema_name().to_string()),
         }
     }

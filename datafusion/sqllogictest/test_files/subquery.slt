@@ -2606,15 +2606,6 @@ false
 query error DataFusion error: External error: Scalar subquery returned more than one row
 SELECT (SELECT count(*) FROM sq_empty), (SELECT v FROM sq_values);
 
-# A scalar subquery's value keeps its qualifier, so it does not clash with an
-# outer column of the same name (an unqualified `x` beside `o.x` would be
-# ambiguous)
-query II rowsort
-SELECT o.x, (SELECT i.x FROM sq_main i WHERE i.x = 20) FROM sq_main o;
-----
-10 20
-20 20
-
 #############
 ## Uncorrelated scalar subqueries in various expression contexts
 #############
