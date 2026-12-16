@@ -23,6 +23,9 @@ pub(super) struct EarlyStoppingStream<S> {
     /// Has the stream finished processing? All subsequent polls will return
     /// None
     done: bool,
+    /// Has the stream been polled? A file planned ahead is opened before its
+    /// turn, so the filter may prune it before its first batch.
+    started: bool,
     file_pruner: FilePruner,
     files_ranges_pruned_statistics: PruningMetrics,
     /// The inner stream, dropped as soon as this stream is done with it.
@@ -44,6 +47,7 @@ impl<S> EarlyStoppingStream<S> {
     ) -> Self {
         Self {
             done: false,
+            started: false,
             inner: Some(stream),
             file_pruner,
             files_ranges_pruned_statistics,
@@ -63,19 +67,25 @@ where
 {
     fn check_prune(&mut self, input: Result<RecordBatch>) -> Result<Option<RecordBatch>> {
         let batch = input?;
-
-        // Since dynamic filters may have been updated, see if we can stop
-        // reading this stream entirely.
-        if self.file_pruner.should_prune()? {
-            self.files_ranges_pruned_statistics.add_pruned(1);
-            // Previously this file range has been counted as matched
-            self.files_ranges_pruned_statistics.subtract_matched(1);
-            self.finish();
+        if self.pruned()? {
             Ok(None)
         } else {
             // Return the adapted batch
             Ok(Some(batch))
         }
+    }
+
+    /// Since dynamic filters may have been updated, see if we can stop
+    /// reading this stream entirely, and stop it if so.
+    fn pruned(&mut self) -> Result<bool> {
+        if !self.file_pruner.should_prune()? {
+            return Ok(false);
+        }
+        self.files_ranges_pruned_statistics.add_pruned(1);
+        // Previously this file range has been counted as matched
+        self.files_ranges_pruned_statistics.subtract_matched(1);
+        self.finish();
+        Ok(true)
     }
 }
 
@@ -91,6 +101,16 @@ where
     ) -> Poll<Option<Self::Item>> {
         if self.done {
             return Poll::Ready(None);
+        }
+        // Before the first batch too: its reads may be in flight already, and
+        // the bytes are dropped without being decoded.
+        if !self.started {
+            self.started = true;
+            match self.pruned() {
+                Ok(true) => return Poll::Ready(None),
+                Ok(false) => {}
+                Err(e) => return Poll::Ready(Some(Err(e))),
+            }
         }
         let Some(inner) = self.inner.as_mut() else {
             return Poll::Ready(None);
@@ -226,6 +246,31 @@ mod tests {
             dropped.load(Ordering::Relaxed),
             "the inner stream must be released when the scan stops, not when the \
              wrapper is eventually dropped",
+        );
+    }
+
+    /// A file planned ahead is opened, and its first request read ahead,
+    /// before its turn. If the dynamic filter prunes it by then, its stream
+    /// must end without being polled, so the bytes read ahead are dropped
+    /// without a batch being decoded.
+    #[tokio::test]
+    async fn a_file_pruned_before_its_first_batch_is_never_polled() {
+        let schema = schema();
+        let polled = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&polled);
+        let batches = stream::iter(vec![Ok(batch(&schema))]).inspect(move |_| {
+            seen.store(true, Ordering::Relaxed);
+        });
+        let mut early_stopping = EarlyStoppingStream::new(
+            Box::pin(batches),
+            pruning_filter(&schema),
+            PruningMetrics::new(),
+        );
+
+        assert!(early_stopping.next().await.is_none());
+        assert!(
+            !polled.load(Ordering::Relaxed),
+            "a file the filter has pruned must not be read"
         );
     }
 

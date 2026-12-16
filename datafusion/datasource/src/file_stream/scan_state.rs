@@ -19,6 +19,11 @@ use futures::{FutureExt as _, StreamExt as _};
 use super::work_source::WorkSource;
 use super::{FileStreamMetrics, OnError};
 
+/// The most files a partition plans ahead of the one it decodes. Peer: Velox's
+/// `max_split_preload_per_driver`, 2
+/// (<https://github.com/facebookincubator/velox/blob/main/velox/docs/configs.rst>).
+const FILES_AHEAD: usize = 2;
+
 /// State [`FileStreamState::Scan`].
 ///
 /// There is one `ScanState` per `FileStream`, and thus per output partition.
@@ -32,9 +37,10 @@ use super::{FileStreamMetrics, OnError};
 /// To avoid challenges controlling buffering, the ScanState only ever has a
 /// single planner I/O outstanding at any time. Planning waits for the active
 /// reader to end, unless the reader reports that it has issued its last read
-/// ([`Morsel::reads_issued`]): then the next file is planned while the reader
-/// still decodes, so its first read overlaps that decoding. A scan with a
-/// limit never plans ahead.
+/// ([`Morsel::reads_issued`]): then up to [`FILES_AHEAD`] next files are
+/// planned while the reader still decodes, one after another, and their
+/// morsels' first reads are driven meanwhile ([`Morsel::poll_read_ahead`]), so
+/// they overlap that decoding. A scan with a limit never plans ahead.
 ///
 /// # State Transitions
 ///
@@ -72,9 +78,12 @@ pub(super) struct ScanState {
     reader: Option<BoxStream<'static, Result<RecordBatch>>>,
     /// Set by the active reader once it has issued its last read.
     reads_issued: Option<ReadsIssued>,
-    /// The file being planned while the active reader still decodes. Every
-    /// planner, planner I/O and morsel queued meanwhile is this file's.
+    /// The file being planned ahead, until its planning ends. Every planner and
+    /// planner I/O queued meanwhile is this file's, and so are `ahead_morsels`.
     ahead: Option<PartitionedFile>,
+    /// The morsels of the file being planned ahead, which join `ready_morsels`
+    /// once its planning ends.
+    ahead_morsels: VecDeque<Box<dyn Morsel>>,
     /// A file whose planning ahead failed, planned again in turn: planning
     /// ahead (a memory reservation refused while the active reader holds its
     /// data, say) never fails the scan where planning in turn would not.
@@ -106,6 +115,7 @@ impl ScanState {
             reader: None,
             reads_issued: None,
             ahead: None,
+            ahead_morsels: Default::default(),
             replan: None,
             pending_planner: None,
             metrics,
@@ -165,12 +175,17 @@ impl ScanState {
             }
         }
 
-        // Plan the next file while the active reader decodes, once it has
-        // issued its last read.
-        if self.reader.is_some()
+        // Plan the next files while the active reader decodes, once it has
+        // issued its last read, and drive their first reads.
+        if (self.reader.is_some() || self.ahead.is_some())
             && let Some(planned) = self.plan_ahead()
         {
             return planned;
+        }
+        if self.reader.is_some() {
+            for morsel in self.ready_morsels.iter_mut() {
+                morsel.poll_read_ahead(cx);
+            }
         }
 
         // Next try and get the next batch from the active reader, if any.
@@ -313,28 +328,35 @@ impl ScanState {
 
 impl ScanState {
     /// While the active reader decodes, once it has issued its last read,
-    /// plans the partition's next file one step, so that file's first read is
-    /// in flight when the reader ends. `None` when there is nothing to plan
-    /// ahead.
+    /// plans the partition's next files one step, up to [`FILES_AHEAD`] of
+    /// them, one at a time, so their first reads are in flight when the reader
+    /// ends. A file being planned ahead is planned here to its end, even once
+    /// the reader has ended, so its morsels keep their order and an error in
+    /// its planning is raised in turn. `None` when there is nothing to plan.
     fn plan_ahead(&mut self) -> Option<ScanAndReturn> {
-        if !self.ready_morsels.is_empty() || self.pending_planner.is_some() {
+        if self.pending_planner.is_some() {
             return None;
         }
         if self.ahead.is_some() {
             let planner = self.ready_planners.pop_front()?;
             match planner.plan() {
                 Ok(Some(mut plan)) => {
-                    self.ready_morsels.extend(plan.take_morsels());
+                    self.ahead_morsels.extend(plan.take_morsels());
                     self.ready_planners.extend(plan.take_ready_planners());
                     self.pending_planner = plan.take_pending_planner();
                 }
-                // Nothing to read in it, so the file after it may be planned.
                 Ok(None) => {
                     self.metrics.files_processed.add(1);
                     self.metrics.time_opening.stop();
-                    self.ahead = None;
                 }
-                Err(_) => self.drop_ahead(),
+                Err(_) => {
+                    self.drop_ahead();
+                    return Some(ScanAndReturn::Continue);
+                }
+            }
+            if self.ready_planners.is_empty() && self.pending_planner.is_none() {
+                self.ready_morsels.append(&mut self.ahead_morsels);
+                self.ahead = None;
             }
             return Some(ScanAndReturn::Continue);
         }
@@ -343,6 +365,7 @@ impl ScanState {
             || self.remain.is_some()
             || self.replan.is_some()
             || !self.ready_planners.is_empty()
+            || self.ready_morsels.len() >= FILES_AHEAD
         {
             return None;
         }
@@ -367,20 +390,20 @@ impl ScanState {
     }
 
     /// Drops the planning of the file opened ahead after an error, so it is
-    /// planned again in turn and its error, if any, is raised from there.
+    /// planned again in turn and its error, if any, is raised from there. The
+    /// files planned ahead before it keep their morsels.
     fn drop_ahead(&mut self) {
         self.metrics.time_opening.stop();
         self.ready_planners.clear();
-        self.ready_morsels.clear();
+        self.ahead_morsels.clear();
         self.pending_planner = None;
         self.replan = self.ahead.take();
     }
 
-    /// The active reader is done: planning continues in turn.
+    /// The active reader is done: its flag goes with it.
     fn end_reader(&mut self) {
         self.reader = None;
         self.reads_issued = None;
-        self.ahead = None;
     }
 }
 

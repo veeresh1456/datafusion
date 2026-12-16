@@ -28,6 +28,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::task::Poll;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
@@ -315,6 +316,21 @@ pub(crate) struct PushDecoderStreamState {
     /// group at a time as they are decoded or skipped, and topped up to the
     /// full range when the stream is dropped.
     pub(crate) byte_progress: ByteProgress,
+    /// An error of the next row group's boundary work, done early while reading
+    /// ahead, raised once the active reader's batches are out.
+    pub(crate) deferred_error: Option<DataFusionError>,
+    /// What a fresh decoder needs, for a scan with a row-group pruner: a row
+    /// group read ahead that the dynamic filter prunes by its turn is skipped
+    /// by restarting the decoder past it.
+    pub(crate) restart: Option<Restart>,
+}
+
+/// The options of the file's decoder that [`PushDecoderStreamState`] does not
+/// otherwise keep, to build a fresh one for the row groups left.
+pub(crate) struct Restart {
+    pub(crate) metadata: ArrowReaderMetadata,
+    pub(crate) batch_size: usize,
+    pub(crate) force_filter_selections: bool,
 }
 
 /// A reusable, `Arc`-shared list of prebuilt row-filter candidates.
@@ -446,9 +462,16 @@ impl PushDecoderStreamState {
                 && let Some(queued) = self.queued_reader.take()
             {
                 self.active_reader = Some(queued);
-                if let Err(e) = self.read_ahead() {
-                    return Some((Err(e), self));
-                }
+                self.read_ahead();
+            }
+            // Issue, and then drive, the read-ahead's reads before decoding.
+            if self.fetcher.has_ahead() {
+                let fetcher = &mut self.fetcher;
+                std::future::poll_fn(|cx| {
+                    fetcher.poll(cx);
+                    Poll::Ready(())
+                })
+                .await;
             }
             if let Some(reader) = self.active_reader.as_mut() {
                 match reader.next() {
@@ -468,6 +491,20 @@ impl PushDecoderStreamState {
                             continue;
                         }
                     }
+                }
+            }
+            if let Some(e) = self.deferred_error.take() {
+                return Some((Err(e), self));
+            }
+            // A row group read ahead that the dynamic filter has pruned since.
+            if self.row_group_pruner.is_some() && self.fetcher.has_ahead() {
+                timer.stop();
+                let skipped = self.skip_pruned_ahead().await;
+                timer.restart();
+                match skipped {
+                    Ok(true) => return None,
+                    Ok(false) => {}
+                    Err(e) => return Some((Err(e), self)),
                 }
             }
 
@@ -514,9 +551,7 @@ impl PushDecoderStreamState {
                         self.byte_progress.credit(entry.bytes);
                     }
                     self.active_reader = Some(reader);
-                    if let Err(e) = self.read_ahead() {
-                        return Some((Err(e), self));
-                    }
+                    self.read_ahead();
                 }
                 Ok(DecodeResult::Finished) => return None,
                 Err(e) => {
@@ -559,6 +594,10 @@ impl PushDecoderStreamState {
         {
             self.sync_rg_plan_to_decoder_frontier()?;
         }
+        // Pruning emptied the plan before, while reading ahead.
+        if at_boundary && self.rg_plan.is_empty() && self.row_group_pruner.is_some() {
+            return Ok(true);
+        }
         if at_boundary && !self.rg_plan.is_empty() {
             let pruned_count = self.prune_boundary_row_groups();
             return self.rebuild_decoder_at_boundary(pruned_count);
@@ -574,14 +613,24 @@ impl PushDecoderStreamState {
     /// request is all its projected columns. A request needing no data hands
     /// out the next reader at once, which is queued.
     ///
-    /// The next row group's boundary work is done now rather than once the
-    /// reader is drained, with the same result: a scan that reads ahead has no
-    /// row-group pruner (its predicate watches no dynamic filter), so that
-    /// work is the plan sync and the filter toggle, which follow the plan
-    /// alone. Once the decoder has nothing left to request, the `FileStream`
-    /// is told it may plan the partition's next file.
-    pub(crate) fn read_ahead(&mut self) -> Result<()> {
-        if !self.fetcher.reads_ahead() || self.queued_reader.is_some() {
+    /// The next row group's boundary work (plan sync, pruning, filter toggle)
+    /// is done now rather than once the reader is drained. A dynamic filter
+    /// that prunes the row group later drops the bytes read ahead
+    /// (`skip_pruned_ahead`). An error of that work is raised once the active
+    /// reader's batches are out, as it would have been. Once the decoder has
+    /// nothing left to request, the `FileStream` is told it may plan the
+    /// partition's next files.
+    pub(crate) fn read_ahead(&mut self) {
+        if let Err(e) = self.try_read_ahead() {
+            self.deferred_error.get_or_insert(e);
+        }
+    }
+
+    fn try_read_ahead(&mut self) -> Result<()> {
+        if !self.fetcher.reads_ahead()
+            || self.queued_reader.is_some()
+            || self.deferred_error.is_some()
+        {
             return Ok(());
         }
         if !self
@@ -591,12 +640,10 @@ impl PushDecoderStreamState {
         {
             return Ok(());
         }
-        if self.row_filter_context.is_some() {
-            self.sync_rg_plan_to_decoder_frontier()?;
-        }
-        if !self.rg_plan.is_empty() {
-            // Without pruning, a non-empty plan is never emptied here.
-            self.rebuild_decoder_at_boundary(0)?;
+        if self.at_boundary()? {
+            // Pruning emptied the plan: the stream ends after this reader.
+            self.fetcher.issued_all();
+            return Ok(());
         }
         let Some(decoder) = self.decoder.as_mut() else {
             return Ok(());
@@ -611,6 +658,68 @@ impl PushDecoderStreamState {
             }
             DecodeResult::Finished => self.fetcher.issued_all(),
         }
+        Ok(())
+    }
+
+    /// When the next row group was read ahead and the dynamic filter has
+    /// pruned it since, drops the bytes read ahead without decoding them and
+    /// restarts the decoder past it (the decoder can be rebuilt only between
+    /// row groups, and it has started this one). Returns `true` when no row
+    /// group is left.
+    async fn skip_pruned_ahead(&mut self) -> Result<bool> {
+        let Some(rg_index) = self.rg_plan.front().map(|entry| entry.rg_index) else {
+            return Ok(false);
+        };
+        let Some(pruner) = self.row_group_pruner.as_mut() else {
+            return Ok(false);
+        };
+        if !self.fetcher.has_ahead() || !pruner.should_prune(&[rg_index]) {
+            return Ok(false);
+        }
+        self.fetcher.discard().await;
+        if let Some(entry) = self.rg_plan.pop_front() {
+            self.row_groups_pruned_dynamic.add(1);
+            self.byte_progress.credit(entry.bytes);
+        }
+        if self.rg_plan.is_empty() {
+            return Ok(true);
+        }
+        self.restart_decoder()?;
+        Ok(false)
+    }
+
+    /// A fresh decoder for the row groups left in `rg_plan`, with the row
+    /// filter as installed now; the boundary work then toggles it. A scan
+    /// with a row-group pruner has no row selection (the opener builds a
+    /// pruner only then), so each row group is read whole.
+    fn restart_decoder(&mut self) -> Result<()> {
+        let Some(restart) = self.restart.as_ref() else {
+            return internal_err!("no decoder options to restart a parquet scan");
+        };
+        let selections = self
+            .rg_plan
+            .iter()
+            .map(|entry| RowGroupSelection::new(entry.rg_index, None))
+            .collect();
+        let config = DecoderBuilderConfig {
+            projection_mask: self.decoder_projection.projection_mask(),
+            batch_size: restart.batch_size,
+            arrow_reader_metrics: &self.arrow_reader_metrics,
+            force_filter_selections: restart.force_filter_selections,
+            decoder_limit: None,
+        };
+        let mut builder = config.build(selections, restart.metadata.clone());
+        if let Some(ctx) = self.row_filter_context.as_ref() {
+            if self.filter_installed {
+                builder = builder.with_row_filter(ctx.build_row_filter());
+                if let Some(cap) = ctx.max_predicate_cache_size {
+                    builder = builder.with_max_predicate_cache_size(cap);
+                }
+            } else {
+                builder = builder.with_row_filter(RowFilter::new(vec![]));
+            }
+        }
+        self.decoder = Some(builder.build()?);
         Ok(())
     }
 

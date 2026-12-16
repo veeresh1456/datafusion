@@ -51,6 +51,12 @@ pub trait Morsel: Send + Debug {
     fn reads_issued(&self) -> Option<ReadsIssued> {
         None
     }
+
+    /// Drives the reads this morsel has started before it became a stream,
+    /// without waiting for them. The `FileStream` calls it while the morsel
+    /// waits behind the active reader, so a file planned ahead has its first
+    /// read in flight. The default does nothing.
+    fn poll_read_ahead(&mut self, _cx: &mut Context<'_>) {}
 }
 
 /// Set by a morsel's stream once it has issued its last read. See

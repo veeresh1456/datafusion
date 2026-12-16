@@ -16,8 +16,8 @@ use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
 use crate::page_filter::PagePruningAccessPlanFilter;
 use crate::push_decoder::{
-    DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, RgPlanEntry,
-    RowFilterContext, RowGroupPruner,
+    DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, Restart,
+    RgPlanEntry, RowFilterContext, RowGroupPruner,
 };
 use crate::read_ahead::Fetcher;
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
@@ -41,6 +41,7 @@ use std::fmt;
 use std::future::Future;
 use std::mem;
 use std::sync::Arc;
+use std::task::Context;
 
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
 #[cfg(feature = "parquet_encryption")]
@@ -60,6 +61,7 @@ use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
+    PruningMetrics,
 };
 use datafusion_pruning::{FilePruner, PruningPredicate, PruningPredicateBuilder};
 
@@ -705,7 +707,12 @@ impl ParquetOpenState {
 
 /// Implements the Morsel API
 struct ParquetStreamMorsel {
-    stream: BoxStream<'static, Result<RecordBatch>>,
+    /// The file's stream, before it is one: its first request may already be
+    /// read ahead, driven by [`Morsel::poll_read_ahead`] until then.
+    state: PushDecoderStreamState,
+    /// The pruner that ends the stream early once a dynamic filter prunes the
+    /// file, with its metric, when one still watches.
+    early_stop: Option<(FilePruner, PruningMetrics)>,
     /// Set once the stream has issued its last read, when it reads ahead.
     reads_issued: Option<ReadsIssued>,
 }
@@ -719,11 +726,29 @@ impl fmt::Debug for ParquetStreamMorsel {
 
 impl Morsel for ParquetStreamMorsel {
     fn into_stream(self: Box<Self>) -> BoxStream<'static, Result<RecordBatch>> {
-        self.stream
+        let Self {
+            state, early_stop, ..
+        } = *self;
+        let stream = state.into_stream();
+        // Wrap the stream so a dynamic filter can stop the file scan early, but
+        // only when the pruner is still watching a filter that can change
+        // mid-scan. For a static (or already-complete) predicate the up-front
+        // `prune_file` check already captured everything that can be pruned, so
+        // per-batch re-checking would only add overhead.
+        match early_stop {
+            Some((file_pruner, metrics)) => {
+                EarlyStoppingStream::new(stream, file_pruner, metrics).boxed()
+            }
+            None => stream,
+        }
     }
 
     fn reads_issued(&self) -> Option<ReadsIssued> {
         self.reads_issued.clone()
+    }
+
+    fn poll_read_ahead(&mut self, cx: &mut Context<'_>) {
+        self.state.fetcher.poll(cx);
     }
 }
 
@@ -1896,17 +1921,16 @@ impl RowGroupsPrunedParquetOpen {
             .file_metrics
             .row_groups_pruned_dynamic_filter
             .clone();
-        // Read ahead only where every request the decoder makes is needed: a
-        // limit may be met by the rows already read, and a dynamic filter
-        // still being built may prune the next row group or file.
-        let watching = prepared.predicate.as_ref().is_some_and(|predicate| {
-            matches!(
-                DynamicFilterTracking::classify(predicate),
-                DynamicFilterTracking::Watching(_)
-            )
+        // No read-ahead under a limit pushed into the scan: the rows already
+        // read may meet it. A dynamic filter that prunes a row group read ahead
+        // drops its bytes undecoded (`skip_pruned_ahead`), so it needs the
+        // options to restart the decoder.
+        let reads_issued = prepared.limit.is_none().then(ReadsIssued::default);
+        let restart = row_group_pruner.as_ref().map(|_| Restart {
+            metadata: reader_metadata.clone(),
+            batch_size: prepared.batch_size,
+            force_filter_selections: prepared.force_filter_selections,
         });
-        let reads_issued =
-            (prepared.limit.is_none() && !watching).then(ReadsIssued::default);
         let mut state = PushDecoderStreamState {
             decoder: Some(decoder),
             active_reader: None,
@@ -1924,28 +1948,19 @@ impl RowGroupsPrunedParquetOpen {
             filter_installed,
             row_filter_skipped_fully_matched,
             byte_progress,
+            deferred_error: None,
+            restart,
         };
         // The first request starts now, so a file planned while the
         // partition's previous one decodes has its first bytes in flight.
-        state.read_ahead()?;
-        let stream = state.into_stream();
-
-        // Wrap the stream so a dynamic filter can stop the file scan early, but
-        // only when the pruner is still watching a filter that can change
-        // mid-scan. For a static (or already-complete) predicate the up-front
-        // `prune_file` check already captured everything that can be pruned, so
-        // per-batch re-checking would only add overhead.
-        let stream = match prepared.file_pruner {
-            Some(file_pruner) if file_pruner.is_watching() => EarlyStoppingStream::new(
-                stream,
-                file_pruner,
-                files_ranges_pruned_statistics,
-            )
-            .boxed(),
-            _ => stream,
-        };
+        state.read_ahead();
+        let early_stop = prepared
+            .file_pruner
+            .filter(FilePruner::is_watching)
+            .map(|file_pruner| (file_pruner, files_ranges_pruned_statistics));
         Ok(ParquetStreamMorsel {
-            stream,
+            state,
+            early_stop,
             reads_issued,
         })
     }
@@ -6145,6 +6160,7 @@ mod test {
     mod read_ahead {
         use super::*;
         use bytes::Bytes;
+        use datafusion_common_runtime::SpawnedTask;
         use futures::FutureExt;
         use futures::future::BoxFuture;
         use parquet::arrow::arrow_reader::ArrowReaderOptions;
@@ -6273,7 +6289,7 @@ mod test {
             schema: SchemaRef,
             requests: &Requests,
             refuse: Option<usize>,
-        ) -> ParquetMorselizer {
+        ) -> ParquetMorselizerBuilder {
             let mut builder = ParquetMorselizerBuilder::new()
                 .with_store(Arc::clone(store))
                 .with_schema(schema)
@@ -6284,48 +6300,96 @@ mod test {
                     refuse,
                 }));
             builder.batch_size = 1;
-            builder.build()
+            builder
+        }
+
+        /// The row group `i`'s byte range in `metadata`'s file.
+        fn row_group(metadata: &ParquetMetaData, i: usize) -> Range<u64> {
+            let (start, len) = metadata.row_group(i).column(0).byte_range();
+            start..start + len
+        }
+
+        /// Whether every range of `request` lies in `rg`.
+        fn within(request: &[Range<u64>], rg: &Range<u64>) -> bool {
+            request
+                .iter()
+                .all(|r| rg.start <= r.start && r.end <= rg.end)
         }
 
         /// Why required: the read-ahead's purpose. While a row group's batches
         /// are still being taken, the decoder's request for the next row group
         /// must already be issued; otherwise a scan on object storage waits a
-        /// round trip for every row group, after decoding the one before.
-        #[tokio::test]
+        /// round trip for every row group, after decoding the one before. The
+        /// scan runs in a task on the runtime's one worker, as a query's does,
+        /// and nothing yields: a request left to a task spawned from there
+        /// would wait in the worker's LIFO slot until the scan's task yields.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
         async fn the_next_row_groups_request_is_issued_while_a_row_group_decodes() {
             let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
             let (schema, file, metadata) = three_row_groups(&store).await;
             let requests = Requests::default();
-            let morselizer = morselizer(&store, schema, &requests, None);
+            let morselizer = morselizer(&store, schema, &requests, None).build();
+
+            let issued_by_then = Arc::clone(&requests);
+            let scan = SpawnedTask::spawn(async move {
+                let mut stream = open_file(&morselizer, file).await.unwrap();
+                let first = stream.next().await.unwrap().unwrap();
+                let issued = issued_by_then.lock().unwrap().clone();
+                let rest = collect_int32_values(stream).await;
+                (first, issued, rest)
+            });
+            let (first, issued, rest) = scan.join().await.unwrap();
+
+            assert_eq!(first.num_rows(), 1, "row group 0 still had rows to decode");
+            assert_eq!(issued.len(), 2, "requests issued: {issued:?}");
+            assert!(within(&issued[0], &row_group(&metadata, 0)), "{issued:?}");
+            assert!(within(&issued[1], &row_group(&metadata, 1)), "{issued:?}");
+            let mut values = first
+                .column(0)
+                .as_primitive::<Int32Type>()
+                .values()
+                .to_vec();
+            values.extend(rest);
+            assert_eq!(values, (1..=9).collect::<Vec<_>>());
+        }
+
+        /// Why required: a dynamic filter (a TopK's bound, a join's or an
+        /// aggregate's filter) may prune a row group after its first request
+        /// was read ahead. The row group must then be skipped as it would be
+        /// without read-ahead: its rows don't come back, and its bytes are
+        /// dropped without being decoded.
+        #[tokio::test]
+        async fn a_row_group_pruned_after_its_read_ahead_is_skipped() {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (schema, file, metadata) = three_row_groups(&store).await;
+            let requests = Requests::default();
+            let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>],
+                logical2physical(&col("a").gt(lit(0)), &schema),
+            ));
+            let morselizer = morselizer(&store, Arc::clone(&schema), &requests, None)
+                .with_predicate(Arc::clone(&dynamic) as Arc<dyn PhysicalExpr>)
+                .build();
 
             let mut stream = open_file(&morselizer, file).await.unwrap();
             let first = stream.next().await.unwrap().unwrap();
-            assert_eq!(first.num_rows(), 1, "row group 0 still has rows to decode");
-            // On this single-threaded runtime the read-ahead's task runs only
-            // once the test yields.
-            tokio::task::yield_now().await;
-
-            let issued = requests.lock().unwrap().clone();
-            let row_group = |i: usize| {
-                let (start, len) = metadata.row_group(i).column(0).byte_range();
-                start..start + len
-            };
-            let within = |request: &[Range<u64>], rg: &Range<u64>| {
-                request
-                    .iter()
-                    .all(|r| rg.start <= r.start && r.end <= rg.end)
-            };
-            assert_eq!(issued.len(), 2, "requests issued: {issued:?}");
-            assert!(within(&issued[0], &row_group(0)), "{issued:?}");
-            assert!(within(&issued[1], &row_group(1)), "{issued:?}");
-
+            assert_eq!(requests.lock().unwrap().len(), 2, "row group 1 read ahead");
+            // The bound tightens while row group 0 decodes: row group 1 (4-6)
+            // can no longer match.
+            dynamic
+                .update(logical2physical(&col("a").gt(lit(6)), &schema))
+                .unwrap();
             let mut values = first
                 .column(0)
                 .as_primitive::<Int32Type>()
                 .values()
                 .to_vec();
             values.extend(collect_int32_values(stream).await);
-            assert_eq!(values, (1..=9).collect::<Vec<_>>());
+
+            assert_eq!(values, vec![1, 2, 3, 7, 8, 9]);
+            let issued = requests.lock().unwrap().clone();
+            assert_eq!(issued.len(), 3, "requests issued: {issued:?}");
+            assert!(within(&issued[2], &row_group(&metadata, 2)), "{issued:?}");
         }
 
         /// Why required: memory. A read-ahead the query's memory pool refuses
@@ -6338,7 +6402,7 @@ mod test {
             let (schema, file, _) = three_row_groups(&store).await;
             let requests = Requests::default();
             // Request 0 is row group 0's; request 1, row group 1's, read ahead.
-            let morselizer = morselizer(&store, schema, &requests, Some(1));
+            let morselizer = morselizer(&store, schema, &requests, Some(1)).build();
 
             let stream = open_file(&morselizer, file).await.unwrap();
             let batches = stream.try_collect::<Vec<_>>().await.unwrap();
