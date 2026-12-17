@@ -37,8 +37,8 @@ use crate::{
 };
 
 use super::dml::InsertOp;
+use crate::expr_schema::can_cast_at_planning;
 use crate::logical_plan::information_schema::ColumnsDetail;
-use arrow::compute::can_cast_types;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion_common::display::ToStringifiedPlan;
 use datafusion_common::file_options::file_type::FileType;
@@ -434,7 +434,7 @@ impl LogicalPlanBuilder {
                 let data_type = value.get_type(schema)?;
 
                 if !data_type.equals_datatype(field_type)
-                    && !can_cast_types(&data_type, field_type)
+                    && !can_cast_at_planning(&data_type, field_type)
                 {
                     return exec_err!(
                         "Types don't match and no valid cast exists, received data of type {} for field of type {}",
@@ -3567,6 +3567,55 @@ mod tests {
             err.strip_backtrace(),
             "Execution error: Types don't match and no valid cast exists, \
          received data of type Boolean for field of type Date32"
+        );
+    }
+
+    /// A text value cast to a struct column is planned (an analyzer rule of a
+    /// struct-backed extension type reads it), as struct-to-struct already is,
+    /// in a VALUES list typed by its table and in an assignment's `cast_to`; a
+    /// number still is not.
+    #[test]
+    fn test_text_cast_to_struct_at_planning() {
+        let variant = DataType::Struct(
+            vec![
+                Field::new("metadata", DataType::BinaryView, false),
+                Field::new("value", DataType::BinaryView, false),
+            ]
+            .into(),
+        );
+        let schema = Arc::new(
+            DFSchema::from_unqualified_fields(
+                vec![Field::new("v", variant.clone(), true)].into(),
+                HashMap::new(),
+            )
+            .unwrap(),
+        );
+
+        let values =
+            LogicalPlanBuilder::values_with_schema(vec![vec![lit("{}")]], &schema)
+                .unwrap()
+                .build()
+                .unwrap();
+        let LogicalPlan::Values(values) = values else {
+            panic!("expected a VALUES plan");
+        };
+        assert!(
+            matches!(&values.values[0][0], Expr::Cast(c) if c.field.data_type() == &variant)
+        );
+
+        let empty = DFSchema::empty();
+        for text in [
+            lit("{}"),
+            lit(ScalarValue::Utf8View(Some("{}".into()))),
+            lit(ScalarValue::LargeUtf8(Some("{}".into()))),
+        ] {
+            let cast = text.cast_to(&variant, &empty).unwrap();
+            assert!(matches!(cast, Expr::Cast(_)));
+        }
+        let err = lit(1i64).cast_to(&variant, &empty).unwrap_err();
+        assert!(
+            err.strip_backtrace()
+                .starts_with("Error during planning: Cannot automatically convert Int64")
         );
     }
 }
