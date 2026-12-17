@@ -798,20 +798,16 @@ impl ExprSchemable for Expr {
 
 /// Whether a value of `from` may be cast to `to` when a plan is built (an
 /// INSERT's or UPDATE's assignment, a VALUES list typed by its table). Arrow's
-/// [`can_cast_types`], plus two casts to a struct that arrow has no kernel for
-/// and that are resolved later: struct-to-struct, whose fields are matched at
-/// runtime, and text-to-struct, which a struct-backed extension type (Parquet
-/// Variant, for one) reads as its input in an analyzer rule. A text-to-struct
-/// cast no rule rewrites fails when the physical plan is built.
+/// [`can_cast_types`], plus any cast to a struct, which arrow has no kernel for
+/// but which is resolved later: a struct's fields are matched by name at
+/// runtime, and a struct-backed extension type (Parquet Variant, for one) reads
+/// or refuses a value of another type in an analyzer rule, with its own error.
+/// A cast to a struct that no rule rewrites, and that arrow can't run, fails
+/// when the physical plan is built (`cast_with_options` and
+/// `cast_with_target_field` in physical-expr's `expressions/cast.rs`,
+/// "Unsupported CAST").
 pub fn can_cast_at_planning(from: &DataType, to: &DataType) -> bool {
-    match (from, to) {
-        (DataType::Struct(_), DataType::Struct(_)) => true,
-        (
-            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
-            DataType::Struct(_),
-        ) => true,
-        _ => can_cast_types(from, to),
-    }
+    matches!(to, DataType::Struct(_)) || can_cast_types(from, to)
 }
 
 /// Verify that function is invoked with correct number and type of arguments as

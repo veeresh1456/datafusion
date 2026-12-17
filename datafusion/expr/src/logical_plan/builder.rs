@@ -3570,12 +3570,12 @@ mod tests {
         );
     }
 
-    /// A text value cast to a struct column is planned (an analyzer rule of a
-    /// struct-backed extension type reads it), as struct-to-struct already is,
-    /// in a VALUES list typed by its table and in an assignment's `cast_to`; a
-    /// number still is not.
+    /// A value of any type cast to a struct column is planned (an analyzer rule
+    /// of a struct-backed extension type reads or refuses it), as struct-to-struct
+    /// already was, in a VALUES list typed by its table and in an assignment's
+    /// `cast_to`; a cast to another type still follows arrow's casts.
     #[test]
-    fn test_text_cast_to_struct_at_planning() {
+    fn test_cast_to_struct_at_planning() {
         let variant = DataType::Struct(
             vec![
                 Field::new("metadata", DataType::BinaryView, false),
@@ -3591,31 +3591,36 @@ mod tests {
             .unwrap(),
         );
 
-        let values =
-            LogicalPlanBuilder::values_with_schema(vec![vec![lit("{}")]], &schema)
-                .unwrap()
-                .build()
-                .unwrap();
-        let LogicalPlan::Values(values) = values else {
-            panic!("expected a VALUES plan");
-        };
-        assert!(
-            matches!(&values.values[0][0], Expr::Cast(c) if c.field.data_type() == &variant)
-        );
+        for value in [lit("{}"), lit(5i64)] {
+            let values =
+                LogicalPlanBuilder::values_with_schema(vec![vec![value]], &schema)
+                    .unwrap()
+                    .build()
+                    .unwrap();
+            let LogicalPlan::Values(values) = values else {
+                panic!("expected a VALUES plan");
+            };
+            assert!(
+                matches!(&values.values[0][0], Expr::Cast(c) if c.field.data_type() == &variant)
+            );
+        }
 
         let empty = DFSchema::empty();
-        for text in [
+        for value in [
             lit("{}"),
             lit(ScalarValue::Utf8View(Some("{}".into()))),
             lit(ScalarValue::LargeUtf8(Some("{}".into()))),
+            lit(1i64),
+            lit(1.5f64),
         ] {
-            let cast = text.cast_to(&variant, &empty).unwrap();
+            let cast = value.cast_to(&variant, &empty).unwrap();
             assert!(matches!(cast, Expr::Cast(_)));
         }
-        let err = lit(1i64).cast_to(&variant, &empty).unwrap_err();
+        let err = lit(true).cast_to(&DataType::Date32, &empty).unwrap_err();
         assert!(
-            err.strip_backtrace()
-                .starts_with("Error during planning: Cannot automatically convert Int64")
+            err.strip_backtrace().starts_with(
+                "Error during planning: Cannot automatically convert Boolean"
+            )
         );
     }
 }
