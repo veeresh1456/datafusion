@@ -1151,7 +1151,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 // optional keywords don't change behavior
                 let _ = into;
                 let _ = has_table_keyword;
-                self.insert_to_plan(table_name, columns, source, overwrite, replace_into)
+                let params = planner_context.prepare_param_data_types();
+                self.insert_to_plan(
+                    table_name,
+                    columns,
+                    source,
+                    overwrite,
+                    replace_into,
+                    params,
+                )
             }
             Statement::Update(Update {
                 table,
@@ -1203,7 +1211,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 if !order_by.is_empty() {
                     plan_err!("Update ORDER BY not supported")?;
                 }
-                self.update_to_plan(table, &assignments, update_from, selection)
+                let params = planner_context.prepare_param_data_types();
+                self.update_to_plan(table, &assignments, update_from, selection, params)
             }
 
             Statement::Delete(Delete {
@@ -1246,10 +1255,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }
 
                 let table_name = self.get_delete_target(from)?;
-                self.delete_to_plan(&table_name, selection)
+                let params = planner_context.prepare_param_data_types();
+                self.delete_to_plan(&table_name, selection, params)
             }
 
-            Statement::Merge(merge) => self.merge_to_plan(merge),
+            Statement::Merge(merge) => {
+                self.merge_to_plan(merge, planner_context.prepare_param_data_types())
+            }
 
             Statement::StartTransaction {
                 modes,
@@ -2277,6 +2289,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         &self,
         table_name: &ObjectName,
         predicate_expr: Option<SQLExpr>,
+        params: &[Option<FieldRef>],
     ) -> Result<LogicalPlan> {
         // Do a table lookup to verify the table exists
         let table_ref = self.object_name_to_table_reference(table_name.clone())?;
@@ -2288,7 +2301,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let scan =
             LogicalPlanBuilder::scan(table_ref.clone(), Arc::clone(&table_source), None)?
                 .build()?;
-        let mut planner_context = PlannerContext::new();
+        let mut planner_context =
+            PlannerContext::new().with_prepare_param_data_types(params.to_vec());
 
         let source = match predicate_expr {
             None => scan,
@@ -2322,6 +2336,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         assignments: &[Assignment],
         from: Option<TableWithJoins>,
         predicate_expr: Option<SQLExpr>,
+        params: &[Option<FieldRef>],
     ) -> Result<LogicalPlan> {
         let (table_name, table_alias) = match &table.relation {
             TableFactor::Table { name, alias, .. } => (name.clone(), alias.clone()),
@@ -2337,7 +2352,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         )?);
 
         // Overwrite with assignment expressions
-        let mut planner_context = PlannerContext::new();
+        let mut planner_context =
+            PlannerContext::new().with_prepare_param_data_types(params.to_vec());
         let mut assign_map = assignments
             .iter()
             .map(|assign| {
@@ -2430,7 +2446,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         Ok(plan)
     }
 
-    fn merge_to_plan(&self, merge: ast::Merge) -> Result<LogicalPlan> {
+    fn merge_to_plan(
+        &self,
+        merge: ast::Merge,
+        params: &[Option<FieldRef>],
+    ) -> Result<LogicalPlan> {
         let ast::Merge {
             table,
             source,
@@ -2511,7 +2531,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         )?);
 
         // 2. Plan the source (USING clause) as a LogicalPlan
-        let mut planner_context = PlannerContext::new();
+        let mut planner_context =
+            PlannerContext::new().with_prepare_param_data_types(params.to_vec());
         let source_table_with_joins = TableWithJoins {
             relation: source,
             joins: vec![],
@@ -2734,6 +2755,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         source: Box<Query>,
         overwrite: bool,
         replace_into: bool,
+        params: &[Option<FieldRef>],
     ) -> Result<LogicalPlan> {
         // Do a table lookup to verify the table exists
         let table_name = self.object_name_to_table_reference(table_name)?;
@@ -2828,10 +2850,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }
             }
         }
+        // A type the caller declared wins over the column's: the columns type only the
+        // untyped slots.
         let prepare_param_data_types = {
-            let len = prepare_param_data_types.keys().last().map_or(0, |&k| k + 1);
-            (0..len)
-                .map(|i| prepare_param_data_types.remove(&i))
+            let inferred = prepare_param_data_types.keys().last().map_or(0, |&k| k + 1);
+            (0..inferred.max(params.len()))
+                .map(|i| {
+                    let declared = params.get(i).cloned().flatten();
+                    let inferred = prepare_param_data_types.remove(&i);
+                    declared.or(inferred)
+                })
                 .collect()
         };
 

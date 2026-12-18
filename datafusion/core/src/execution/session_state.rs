@@ -640,7 +640,42 @@ impl SessionState {
         &self,
         statement: Statement,
     ) -> datafusion_common::Result<LogicalPlan> {
-        let references = self.resolve_table_references(&statement)?;
+        let provider = self.context_provider(&statement).await?;
+        let query = SqlToRel::new_with_options(&provider, self.get_parser_options());
+        query.statement_to_plan(statement)
+    }
+
+    /// Convert an AST Statement into a LogicalPlan whose placeholders `$1`, `$2`, ...
+    /// take the types in `params` from the start, as a PREPARE's do: a `None` slot is
+    /// untyped, and planning infers it from its use. The types reach every statement
+    /// kind, INSERT, UPDATE, DELETE and MERGE included; an INSERT's VALUES types only
+    /// the untyped slots from its columns.
+    #[cfg(feature = "sql")]
+    pub async fn statement_to_plan_with_param_types(
+        &self,
+        statement: Statement,
+        params: Vec<Option<FieldRef>>,
+    ) -> datafusion_common::Result<LogicalPlan> {
+        let provider = self.context_provider(&statement).await?;
+        let query = SqlToRel::new_with_options(&provider, self.get_parser_options());
+        let mut planner_context =
+            PlannerContext::new().with_prepare_param_data_types(params);
+        let plan = match statement {
+            Statement::Statement(s) => {
+                query.sql_statement_to_plan_with_context(*s, &mut planner_context)?
+            }
+            statement => query.statement_to_plan(statement)?,
+        };
+        Ok(plan)
+    }
+
+    /// The tables `statement` names, resolved, for its planning.
+    #[cfg(feature = "sql")]
+    async fn context_provider(
+        &self,
+        statement: &Statement,
+    ) -> datafusion_common::Result<SessionContextProvider<'_>> {
+        let references = self.resolve_table_references(statement)?;
 
         let mut provider = SessionContextProvider {
             state: self,
@@ -658,9 +693,7 @@ impl SessionState {
                 }
             }
         }
-
-        let query = SqlToRel::new_with_options(&provider, self.get_parser_options());
-        query.statement_to_plan(statement)
+        Ok(provider)
     }
 
     #[cfg(feature = "sql")]

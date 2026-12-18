@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::logical_plan;
-use arrow::datatypes::{DataType, Field, FieldRef, Metadata};
+use crate::{logical_plan, logical_plan_with_param_types};
+use arrow::datatypes::{DataType, Field, FieldRef, Metadata, TimeUnit};
 use datafusion_common::{
     ParamValues, ScalarValue, assert_contains,
     metadata::{ScalarAndMetadata, format_type_and_metadata},
@@ -12,6 +12,7 @@ use datafusion_expr::{LogicalPlan, Prepare, Statement};
 use insta::assert_snapshot;
 use itertools::Itertools as _;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub struct ParameterTest<'a> {
     pub sql: &'a str,
@@ -1143,4 +1144,48 @@ fn test_prepare_statement_bad_list_idx() {
         err.to_string(),
         "Error during planning: Failed to parse placeholder id: invalid digit found in string"
     );
+}
+
+/// The declared types of a statement's parameters, with an untyped slot before a typed one, take hold at
+/// planning: a timestamp less an interval stays a timestamp (inference typed it as the interval), in a query
+/// and in an UPDATE's assignment, and an INSERT's declared slot wins over its column's type.
+#[test]
+fn test_declared_param_types_at_planning() {
+    let ts = DataType::Timestamp(TimeUnit::Nanosecond, None);
+    let declared =
+        |t: &DataType| Some(Arc::new(Field::new("", t.clone(), true)) as FieldRef);
+    let cases = [
+        (
+            "SELECT id FROM person WHERE first_name = $1 AND birth_date > $2 - INTERVAL '1 day'",
+            vec![None, declared(&ts)],
+            vec![("$1", Some(DataType::Utf8)), ("$2", Some(ts.clone()))],
+        ),
+        (
+            "UPDATE person SET birth_date = $1 - INTERVAL '1 day' WHERE id = $2",
+            vec![declared(&ts), None],
+            vec![("$1", Some(ts.clone())), ("$2", Some(DataType::UInt32))],
+        ),
+        (
+            "DELETE FROM person WHERE first_name = $1 AND birth_date > $2 - INTERVAL '1 day'",
+            vec![None, declared(&ts)],
+            vec![("$1", Some(DataType::Utf8)), ("$2", Some(ts.clone()))],
+        ),
+        (
+            "INSERT INTO person (id, first_name, age) VALUES ($1, $2, $3)",
+            vec![None, None, declared(&DataType::Int64)],
+            vec![
+                ("$1", Some(DataType::UInt32)),
+                ("$2", Some(DataType::Utf8)),
+                ("$3", Some(DataType::Int64)),
+            ],
+        ),
+    ];
+    for (sql, params, expected) in cases {
+        let plan = logical_plan_with_param_types(sql, params).unwrap();
+        let expected: HashMap<String, Option<DataType>> = expected
+            .into_iter()
+            .map(|(id, t)| (id.to_owned(), t))
+            .collect();
+        assert_eq!(plan.get_parameter_types().unwrap(), expected, "{sql}");
+    }
 }

@@ -4230,6 +4230,25 @@ fn logical_plan_from_state(
     planner.statement_to_plan(ast.pop_front().unwrap())
 }
 
+/// `sql` planned with its placeholders typed by `params` from the start, as a caller
+/// that knows the declared types plans it; a `None` slot is untyped.
+fn logical_plan_with_param_types(
+    sql: &str,
+    params: Vec<Option<FieldRef>>,
+) -> Result<LogicalPlan> {
+    let context = MockContextProvider {
+        state: mock_session_state(),
+    };
+    let planner = SqlToRel::new_with_options(&context, ParserOptions::default());
+    let mut ast = DFParser::parse_sql_with_dialect(sql, &GenericDialect {})?;
+    let Some(datafusion_sql::parser::Statement::Statement(statement)) = ast.pop_front()
+    else {
+        panic!("expected one SQL statement: {sql}");
+    };
+    let mut planner_context = PlannerContext::new().with_prepare_param_data_types(params);
+    planner.sql_statement_to_plan_with_context(*statement, &mut planner_context)
+}
+
 fn make_udf(name: &'static str, args: Vec<DataType>, return_type: DataType) -> ScalarUDF {
     ScalarUDF::new_from_impl(DummyUDF::new(name, args, return_type))
 }
