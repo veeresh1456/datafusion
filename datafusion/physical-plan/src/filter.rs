@@ -772,8 +772,17 @@ impl ExecutionPlan for FilterExec {
         &self,
         projection: &ProjectionExec,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        // If the projection does not narrow the schema, we should not try to push it down:
-        if projection.expr().len() < projection.input().schema().fields().len() {
+        // If the projection does not narrow the schema, we should not try to push it down.
+        // Nor if it computes anything: below the filter its expressions would run on the rows
+        // the filter drops, and one that can fail (a cast, a division) would fail on them.
+        // Its columns are still narrowed, by embedding them in the filter below.
+        let only_columns = projection
+            .expr()
+            .iter()
+            .all(|p| p.expr.as_any().downcast_ref::<Column>().is_some());
+        if only_columns
+            && projection.expr().len() < projection.input().schema().fields().len()
+        {
             // Each column in the predicate expression must exist after the projection.
             if let Some(new_predicate) =
                 update_expr(self.predicate(), projection.expr(), false)?
@@ -4333,6 +4342,52 @@ mod tests {
         assert_eq!(out_schema.fields().len(), 2);
         assert_eq!(out_schema.field(0).name(), "ts");
         assert_eq!(out_schema.field(1).name(), "tokens");
+        Ok(())
+    }
+
+    /// A projection that computes an expression stays above the filter, so the
+    /// expression never runs on the rows the filter drops (`a / b ... WHERE b <> 0`).
+    #[test]
+    fn test_filter_keeps_computed_projection_above() -> Result<()> {
+        use crate::projection::ProjectionExpr;
+        use datafusion_physical_expr::expressions::col;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let input = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("b", 1)),
+            Operator::NotEq,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
+        ));
+        let filter = Arc::new(FilterExecBuilder::new(predicate, input).build()?);
+        let divide = Arc::new(BinaryExpr::new(
+            col("a", &filter.schema())?,
+            Operator::Divide,
+            col("b", &filter.schema())?,
+        ));
+        let proj_exprs = vec![
+            ProjectionExpr {
+                expr: divide,
+                alias: "q".to_string(),
+            },
+            ProjectionExpr {
+                expr: col("b", &filter.schema())?,
+                alias: "b".to_string(),
+            },
+        ];
+        let projection =
+            ProjectionExec::try_new(proj_exprs, Arc::clone(&filter) as _)?;
+
+        let result = filter.try_swapping_with_projection(&projection)?;
+        // Not swapped: either nothing changes or the filter embeds the columns and the
+        // projection stays on top of it.
+        if let Some(plan) = result {
+            assert!(plan.as_any().downcast_ref::<FilterExec>().is_none());
+        }
         Ok(())
     }
 
