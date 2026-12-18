@@ -779,7 +779,7 @@ impl ExecutionPlan for FilterExec {
         let only_columns = projection
             .expr()
             .iter()
-            .all(|p| p.expr.as_any().downcast_ref::<Column>().is_some());
+            .all(|p| p.expr.downcast_ref::<Column>().is_some());
         if only_columns
             && projection.expr().len() < projection.input().schema().fields().len()
         {
@@ -4386,7 +4386,7 @@ mod tests {
         // Not swapped: either nothing changes or the filter embeds the columns and the
         // projection stays on top of it.
         if let Some(plan) = result {
-            assert!(plan.as_any().downcast_ref::<FilterExec>().is_none());
+            assert!(plan.downcast_ref::<FilterExec>().is_none());
         }
         Ok(())
     }
