@@ -197,6 +197,13 @@ pub(crate) struct MultiLevelMergeBuilder {
     /// the retained workspace, so a merge does not take the memory that other
     /// partitions sharing the pool need.
     fan_in_headroom: Option<FanInHeadroom>,
+    /// When set, a consumer that can spill holds the buffers of the runs a
+    /// pass seats beyond the minimum two, and beyond the bytes the merge
+    /// already holds. A pool that refuses spilling consumers sooner than
+    /// others (a spill line) then stops the merge's optional fan-in there,
+    /// and the merge takes another pass instead. PostgreSQL sizes a merge's
+    /// order from the sort's own memory (`tuplesort_merge_order`).
+    fan_in: Option<MemoryReservation>,
     /// Avoid merging more runs than needed before the final replay pass.
     size_intermediate_merges: bool,
     fetch: Option<usize>,
@@ -241,6 +248,7 @@ impl MultiLevelMergeBuilder {
             merge_pool: None,
             reserve_replay_headroom: false,
             fan_in_headroom: None,
+            fan_in: None,
             size_intermediate_merges: false,
             enable_round_robin_tie_breaker,
             fetch,
@@ -274,6 +282,13 @@ impl MultiLevelMergeBuilder {
         headroom: Option<FanInHeadroom>,
     ) -> Self {
         self.fan_in_headroom = headroom;
+        self
+    }
+
+    /// Seat runs beyond the minimum two on `fan_in`, a reservation of a
+    /// consumer that can spill, registered on the execution pool.
+    pub(super) fn with_fan_in(mut self, fan_in: Option<MemoryReservation>) -> Self {
+        self.fan_in = fan_in;
         self
     }
 
@@ -468,6 +483,7 @@ impl MultiLevelMergeBuilder {
                         return Ok(MergeStep::SplitThenRetry(index));
                     }
                 };
+                let mut fan_in = self.fan_in.as_mut().map(MemoryReservation::take);
 
                 if self.size_intermediate_merges
                     && self.sorted_streams.is_empty()
@@ -506,6 +522,7 @@ impl MultiLevelMergeBuilder {
                             // spill write, then transfer it to the next admission.
                             // This does not reserve additional pool memory.
                             self.reservation = memory_reservation.take();
+                            self.fan_in = fan_in.as_mut().map(MemoryReservation::take);
                         }
                     }
                 }
@@ -569,11 +586,16 @@ impl MultiLevelMergeBuilder {
                 } else {
                     // Attach the memory reservation to the stream to make sure we have enough memory
                     // throughout the merge process as we bypassed the memory pool for the merge sort stream
-                    Ok(MergeStep::Stream {
-                        stream: Box::pin(StreamAttachedReservation::new(
+                    let mut stream: SendableRecordBatchStream =
+                        Box::pin(StreamAttachedReservation::new(
                             merge_sort_stream,
                             memory_reservation,
-                        )),
+                        ));
+                    if let Some(fan_in) = fan_in {
+                        stream = Box::pin(StreamAttachedReservation::new(stream, fan_in));
+                    }
+                    Ok(MergeStep::Stream {
+                        stream,
                         batch_size_limit: output_batch_size,
                     })
                 }
@@ -645,6 +667,9 @@ impl MultiLevelMergeBuilder {
         // allocation, preventing starvation under memory pressure.
         let mut total_needed: usize = 0;
         let mut accepted_memory: usize = 0;
+        // What the minimum runs, or the bytes the reservation already held,
+        // keep on `reservation`; buffers beyond it go to `self.fan_in`.
+        let mut unspillable_floor = reservation.size();
         // What this merge already holds from the pool: its retained workspace
         // when it has one. Seating runs within it takes nothing from others.
         let owned = self
@@ -685,10 +710,11 @@ impl MultiLevelMergeBuilder {
                 && number_of_spills_to_read_for_current_phase
                     < minimum_number_of_required_streams;
             let check_headroom = self.reserve_replay_headroom && !skip_headroom;
-            let check_fan_in_headroom = !check_headroom
-                && fan_in_contended
-                && number_of_spills_to_read_for_current_phase
-                    >= minimum_number_of_required_streams;
+            let beyond_minimum = number_of_spills_to_read_for_current_phase
+                >= minimum_number_of_required_streams;
+            let check_fan_in_headroom =
+                !check_headroom && fan_in_contended && beyond_minimum;
+            let fan_in = self.fan_in.as_mut().filter(|_| beyond_minimum);
             let admission = if check_fan_in_headroom
                 && share.is_some_and(|share| total_needed > share)
             {
@@ -698,7 +724,7 @@ impl MultiLevelMergeBuilder {
                 // workspace, plus as much again, then return the spare bytes.
                 match total_needed.checked_add(total_needed.saturating_sub(owned)) {
                     Some(with_headroom) => {
-                        try_grow_reservation_to_at_least(reservation, with_headroom)
+                        try_grow_seats(reservation, fan_in, with_headroom)
                     }
                     None => resources_err!("Spill merge headroom exceeds usize::MAX"),
                 }
@@ -707,17 +733,20 @@ impl MultiLevelMergeBuilder {
                 // return the spare bytes before exposing the merge stream.
                 match total_needed.checked_mul(2) {
                     Some(with_headroom) => {
-                        try_grow_reservation_to_at_least(reservation, with_headroom)
+                        try_grow_seats(reservation, fan_in, with_headroom)
                     }
                     None => resources_err!("Spill merge headroom exceeds usize::MAX"),
                 }
             } else {
-                try_grow_reservation_to_at_least(reservation, total_needed)
+                try_grow_seats(reservation, fan_in, total_needed)
             };
             match admission {
                 Ok(_) => {
                     number_of_spills_to_read_for_current_phase += 1;
                     accepted_memory = total_needed;
+                    if !beyond_minimum {
+                        unspillable_floor = unspillable_floor.max(total_needed);
+                    }
                 }
                 // If we can't grow the reservation, we need to stop
                 Err(err) => {
@@ -772,8 +801,21 @@ impl MultiLevelMergeBuilder {
 
         if self.reserve_replay_headroom || fan_in_contended {
             // `total_needed` may include a rejected candidate. Keep only the
-            // buffers that were admitted, releasing temporary replay headroom.
-            reservation.shrink(reservation.size() - accepted_memory);
+            // buffers that were admitted, releasing temporary replay headroom,
+            // from `reservation` down to its floor first, then from `fan_in`.
+            let fan_in_size = self.fan_in.as_ref().map_or(0, MemoryReservation::size);
+            let excess =
+                (reservation.size() + fan_in_size).saturating_sub(accepted_memory);
+            let floor = if self.fan_in.is_some() {
+                unspillable_floor
+            } else {
+                0
+            };
+            let from_reservation = excess.min(reservation.size().saturating_sub(floor));
+            reservation.shrink(from_reservation);
+            if let Some(fan_in) = &self.fan_in {
+                fan_in.shrink((excess - from_reservation).min(fan_in_size));
+            }
         }
 
         let spills = self
@@ -998,6 +1040,22 @@ fn split_batch_in_half(batch: RecordBatch) -> Vec<RecordBatch> {
     vec![batch.slice(0, mid), batch.slice(mid, num_rows - mid)]
 }
 
+/// Grows `reservation`, or `fan_in` for what `reservation` doesn't already
+/// hold, so that together they hold at least `needed`.
+fn try_grow_seats(
+    reservation: &mut MemoryReservation,
+    fan_in: Option<&mut MemoryReservation>,
+    needed: usize,
+) -> Result<()> {
+    match fan_in {
+        Some(fan_in) => try_grow_reservation_to_at_least(
+            fan_in,
+            needed.saturating_sub(reservation.size()),
+        ),
+        None => try_grow_reservation_to_at_least(reservation, needed),
+    }
+}
+
 fn effective_spill_merge_fan_in(configured_fan_in: usize) -> usize {
     if configured_fan_in == 0 {
         usize::MAX
@@ -1070,7 +1128,7 @@ mod tests {
     use arrow::compute::concat_batches;
     use arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use datafusion_execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
+        FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
     };
     use datafusion_execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
     use datafusion_physical_expr::expressions::{Column, col};
@@ -1714,6 +1772,58 @@ mod tests {
         drop((reservation, spills, builder, other));
         merge_pool.release_unused();
         assert_eq!(parent.reserved(), 0);
+        Ok(())
+    }
+
+    /// Runs beyond the minimum two are asked for on a consumer that can
+    /// spill. A pool that refuses spilling consumers sooner than others then
+    /// stops the fan-in at two runs, and the merge still returns every row,
+    /// sorted, in more passes.
+    #[tokio::test]
+    async fn fan_in_beyond_the_minimum_two_stops_at_the_spill_line() -> Result<()> {
+        let env = Arc::new(RuntimeEnv::default());
+        let schema = test_schema();
+        let spill_manager = build_spill_manager(&env, &schema);
+        let spilled_rows = spill_manager.metrics.spilled_rows.clone();
+        let (runs, rows) = (6, 128);
+        let files: Vec<_> = (0..runs)
+            .map(|run| {
+                make_sorted_spill_file(
+                    &spill_manager,
+                    &schema,
+                    (0..rows).map(|row| (row * runs + run) as i64).collect(),
+                )
+            })
+            .collect();
+        let batch_memory = files[0].max_record_batch_memory;
+        // A run's two read buffers take four batches. The minimum two runs
+        // take eight of fifteen, which leaves room for a third run on a
+        // consumer that can't spill. An idle spiller halves what spilling
+        // consumers may take to 3.5 batches, short of a third run.
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(15 * batch_memory));
+        let spiller = MemoryConsumer::new("other spiller")
+            .with_can_spill(true)
+            .register(&pool);
+        let fan_in = MemoryConsumer::new("test merge fan-in")
+            .with_can_spill(true)
+            .register(&pool);
+        let builder =
+            build_merge_builder(spill_manager, Arc::clone(&schema), files, &pool, rows)
+                .with_fan_in(Some(fan_in));
+        let batches: Vec<RecordBatch> = builder
+            .create_spillable_merge_stream()
+            .try_collect()
+            .await?;
+        let merged = concat_batches(&schema, &batches)?;
+        let expected = Int64Array::from_iter_values(0..(runs * rows) as i64);
+        assert_eq!(merged.column(0).as_primitive::<Int64Type>(), &expected);
+        // Two runs at a time, the intermediate passes rewrite 2, 2, 2 and 4
+        // runs' rows; three at a time would rewrite 3 and 3.
+        assert_eq!(spilled_rows.value(), (runs + 10) * rows);
+        drop(spiller);
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(env.disk_manager.spilling_progress().active_files_count, 0);
+        assert_eq!(env.disk_manager.used_disk_space(), 0);
         Ok(())
     }
 

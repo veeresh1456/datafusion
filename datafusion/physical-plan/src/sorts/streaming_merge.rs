@@ -91,6 +91,7 @@ pub struct StreamingMergeBuilder<'a> {
     /// Leave memory for others sharing the execution pool when seating more
     /// than the minimum two runs.
     fan_in_headroom: Option<FanInHeadroom>,
+    fan_in: Option<MemoryReservation>,
     min_spill_batch_rows: Option<usize>,
     enable_round_robin_tie_breaker: bool,
 }
@@ -197,6 +198,15 @@ impl<'a> StreamingMergeBuilder<'a> {
         self
     }
 
+    /// Seat spill runs beyond the minimum two, past the bytes the merge already
+    /// holds, on `fan_in`: a reservation of a consumer that can spill, on the
+    /// execution pool. A pool that refuses spilling consumers sooner than
+    /// others then limits the merge's fan-in, and the merge takes more passes.
+    pub(crate) fn with_fan_in(mut self, fan_in: MemoryReservation) -> Self {
+        self.fan_in = Some(fan_in);
+        self
+    }
+
     /// Limit intermediate rewrites when the retained buffer reservation can
     /// also admit the final replay pass with its headroom.
     /// `min_spill_batch_rows` is the minimum largest-batch row count across input
@@ -246,6 +256,7 @@ impl<'a> StreamingMergeBuilder<'a> {
             merge_pool,
             reserve_replay_headroom,
             fan_in_headroom,
+            fan_in,
             min_spill_batch_rows,
             fetch,
             expressions,
@@ -290,6 +301,7 @@ impl<'a> StreamingMergeBuilder<'a> {
             .with_merge_pool(merge_pool)
             .with_replay_headroom(reserve_replay_headroom)
             .with_fan_in_headroom(fan_in_headroom)
+            .with_fan_in(fan_in)
             .with_intermediate_merge_sizing(min_spill_batch_rows)
             .with_max_batch_bytes(max_batch_bytes)
             .create_spillable_merge_stream());

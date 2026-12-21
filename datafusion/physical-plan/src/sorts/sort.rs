@@ -313,6 +313,9 @@ struct ExternalSorter {
     /// Keeps that workspace available to the merge's cursor, row, and batch
     /// reservations even when the execution pool cannot grant more memory.
     merge_pool: Arc<MergeMemoryPool>,
+    /// Holds a spill merge's runs beyond the minimum two. It can spill: the
+    /// merge takes another pass instead of seating them.
+    merge_fan_in: MemoryConsumer,
     /// How much memory to reserve for performing in-memory sort/merges
     /// prior to spilling.
     sort_spill_reservation_bytes: usize,
@@ -358,6 +361,9 @@ impl ExternalSorter {
         ));
         let merge_reservation = MemoryConsumer::new(merge_name)
             .register(&(Arc::clone(&merge_pool) as Arc<dyn MemoryPool>));
+        let merge_fan_in =
+            MemoryConsumer::new(format!("ExternalSorterMergeFanIn[{partition_id}]"))
+                .with_can_spill(true);
 
         let spill_manager = SpillManager::new(
             Arc::clone(&runtime),
@@ -385,6 +391,7 @@ impl ExternalSorter {
             spill_manager,
             merge_reservation,
             merge_pool,
+            merge_fan_in,
             runtime,
             batch_size,
             sort_spill_reservation_bytes,
@@ -495,6 +502,11 @@ impl ExternalSorter {
                 .with_fetch(None)
                 .with_reservation(self.merge_reservation.take())
                 .with_merge_pool(Arc::clone(&self.merge_pool))
+                .with_fan_in(
+                    self.merge_fan_in
+                        .clone_with_new_id()
+                        .register(&self.runtime.memory_pool),
+                )
                 // Other partitions of this sort, still buffering input, share
                 // the pool with this merge, and may hold nothing at the moment
                 // it seats its runs. Seating every run the pool admits would
