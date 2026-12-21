@@ -198,7 +198,7 @@ impl<'a> StreamingMergeBuilder<'a> {
         self
     }
 
-    /// Seat spill runs beyond the minimum two, past the bytes the merge already
+    /// Seat spill runs beyond the floor of six, past the bytes the merge already
     /// holds, on `fan_in`: a reservation of a consumer that can spill, on the
     /// execution pool. A pool that refuses spilling consumers sooner than
     /// others then limits the merge's fan-in, and the merge takes more passes.

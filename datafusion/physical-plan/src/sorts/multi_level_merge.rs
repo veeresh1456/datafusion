@@ -31,6 +31,11 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use futures::TryStreamExt;
 use futures::{Stream, StreamExt};
 
+/// The runs a merge pass seats on its own consumer, when memory allows,
+/// before asking for more through `fan_in`: PostgreSQL's minimum merge order
+/// (`MINORDER` in tuplesort.c, used by `tuplesort_merge_order`).
+const MERGE_ORDER_FLOOR: usize = 6;
+
 /// Leave memory for others sharing the execution pool when a merge seats
 /// more than the minimum two runs.
 #[derive(Debug, Clone)]
@@ -198,7 +203,7 @@ pub(crate) struct MultiLevelMergeBuilder {
     /// partitions sharing the pool need.
     fan_in_headroom: Option<FanInHeadroom>,
     /// When set, a consumer that can spill holds the buffers of the runs a
-    /// pass seats beyond the minimum two, and beyond the bytes the merge
+    /// pass seats beyond [`MERGE_ORDER_FLOOR`], and beyond the bytes the merge
     /// already holds. A pool that refuses spilling consumers sooner than
     /// others (a spill line) then stops the merge's optional fan-in there,
     /// and the merge takes another pass instead. PostgreSQL sizes a merge's
@@ -285,7 +290,7 @@ impl MultiLevelMergeBuilder {
         self
     }
 
-    /// Seat runs beyond the minimum two on `fan_in`, a reservation of a
+    /// Seat runs beyond [`MERGE_ORDER_FLOOR`] on `fan_in`, a reservation of a
     /// consumer that can spill, registered on the execution pool.
     pub(super) fn with_fan_in(mut self, fan_in: Option<MemoryReservation>) -> Self {
         self.fan_in = fan_in;
@@ -667,9 +672,12 @@ impl MultiLevelMergeBuilder {
         // allocation, preventing starvation under memory pressure.
         let mut total_needed: usize = 0;
         let mut accepted_memory: usize = 0;
-        // What the minimum runs, or the bytes the reservation already held,
+        // What the floor's runs, or the bytes the reservation already held,
         // keep on `reservation`; buffers beyond it go to `self.fan_in`.
         let mut unspillable_floor = reservation.size();
+        // In-memory streams count toward the merge order, as they do toward
+        // the minimum two.
+        let floor_seats = MERGE_ORDER_FLOOR.saturating_sub(self.sorted_streams.len());
         // What this merge already holds from the pool: its retained workspace
         // when it has one. Seating runs within it takes nothing from others.
         let owned = self
@@ -714,7 +722,8 @@ impl MultiLevelMergeBuilder {
                 >= minimum_number_of_required_streams;
             let check_fan_in_headroom =
                 !check_headroom && fan_in_contended && beyond_minimum;
-            let fan_in = self.fan_in.as_mut().filter(|_| beyond_minimum);
+            let beyond_floor = number_of_spills_to_read_for_current_phase >= floor_seats;
+            let fan_in = self.fan_in.as_mut().filter(|_| beyond_floor);
             let admission = if check_fan_in_headroom
                 && share.is_some_and(|share| total_needed > share)
             {
@@ -744,7 +753,7 @@ impl MultiLevelMergeBuilder {
                 Ok(_) => {
                     number_of_spills_to_read_for_current_phase += 1;
                     accepted_memory = total_needed;
-                    if !beyond_minimum {
+                    if !beyond_floor {
                         unspillable_floor = unspillable_floor.max(total_needed);
                     }
                 }
@@ -1775,17 +1784,17 @@ mod tests {
         Ok(())
     }
 
-    /// Runs beyond the minimum two are asked for on a consumer that can
+    /// Runs beyond the floor of six are asked for on a consumer that can
     /// spill. A pool that refuses spilling consumers sooner than others then
-    /// stops the fan-in at two runs, and the merge still returns every row,
+    /// stops the fan-in at six runs, and the merge still returns every row,
     /// sorted, in more passes.
     #[tokio::test]
-    async fn fan_in_beyond_the_minimum_two_stops_at_the_spill_line() -> Result<()> {
+    async fn fan_in_beyond_the_floor_of_six_stops_at_the_spill_line() -> Result<()> {
         let env = Arc::new(RuntimeEnv::default());
         let schema = test_schema();
         let spill_manager = build_spill_manager(&env, &schema);
         let spilled_rows = spill_manager.metrics.spilled_rows.clone();
-        let (runs, rows) = (6, 128);
+        let (runs, rows) = (12, 128);
         let files: Vec<_> = (0..runs)
             .map(|run| {
                 make_sorted_spill_file(
@@ -1796,11 +1805,11 @@ mod tests {
             })
             .collect();
         let batch_memory = files[0].max_record_batch_memory;
-        // A run's two read buffers take four batches. The minimum two runs
-        // take eight of fifteen, which leaves room for a third run on a
-        // consumer that can't spill. An idle spiller halves what spilling
-        // consumers may take to 3.5 batches, short of a third run.
-        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(15 * batch_memory));
+        // A run's two read buffers take four batches. The floor's six runs
+        // take 24 of 30, which leaves room for a seventh run on a consumer
+        // that can't spill. An idle spiller halves what spilling consumers
+        // may take to three batches, short of a seventh run.
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(30 * batch_memory));
         let spiller = MemoryConsumer::new("other spiller")
             .with_can_spill(true)
             .register(&pool);
@@ -1817,9 +1826,9 @@ mod tests {
         let merged = concat_batches(&schema, &batches)?;
         let expected = Int64Array::from_iter_values(0..(runs * rows) as i64);
         assert_eq!(merged.column(0).as_primitive::<Int64Type>(), &expected);
-        // Two runs at a time, the intermediate passes rewrite 2, 2, 2 and 4
-        // runs' rows; three at a time would rewrite 3 and 3.
-        assert_eq!(spilled_rows.value(), (runs + 10) * rows);
+        // Six runs at a time, the intermediate passes rewrite 6 and 6 runs'
+        // rows; seven at a time would rewrite 7, then merge the last six.
+        assert_eq!(spilled_rows.value(), (runs + 12) * rows);
         drop(spiller);
         assert_eq!(pool.reserved(), 0);
         assert_eq!(env.disk_manager.spilling_progress().active_files_count, 0);

@@ -313,7 +313,7 @@ struct ExternalSorter {
     /// Keeps that workspace available to the merge's cursor, row, and batch
     /// reservations even when the execution pool cannot grant more memory.
     merge_pool: Arc<MergeMemoryPool>,
-    /// Holds a spill merge's runs beyond the minimum two. It can spill: the
+    /// Holds a spill merge's runs beyond the floor of six. It can spill: the
     /// merge takes another pass instead of seating them.
     merge_fan_in: MemoryConsumer,
     /// How much memory to reserve for performing in-memory sort/merges
