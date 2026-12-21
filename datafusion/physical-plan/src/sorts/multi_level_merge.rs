@@ -1794,7 +1794,7 @@ mod tests {
         let schema = test_schema();
         let spill_manager = build_spill_manager(&env, &schema);
         let spilled_rows = spill_manager.metrics.spilled_rows.clone();
-        let (runs, rows) = (12, 128);
+        let (runs, rows) = (8, 128);
         let files: Vec<_> = (0..runs)
             .map(|run| {
                 make_sorted_spill_file(
@@ -1826,9 +1826,10 @@ mod tests {
         let merged = concat_batches(&schema, &batches)?;
         let expected = Int64Array::from_iter_values(0..(runs * rows) as i64);
         assert_eq!(merged.column(0).as_primitive::<Int64Type>(), &expected);
-        // Six runs at a time, the intermediate passes rewrite 6 and 6 runs'
-        // rows; seven at a time would rewrite 7, then merge the last six.
-        assert_eq!(spilled_rows.value(), (runs + 12) * rows);
+        // Six runs at a time, one intermediate pass rewrites 6 runs' rows and
+        // the last 3 are merged to the output. Seven at a time would rewrite
+        // 7, and two (the old floor) 8 over two passes of four.
+        assert_eq!(spilled_rows.value(), (runs + 6) * rows);
         drop(spiller);
         assert_eq!(pool.reserved(), 0);
         assert_eq!(env.disk_manager.spilling_progress().active_files_count, 0);
