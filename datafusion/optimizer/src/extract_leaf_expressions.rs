@@ -28,7 +28,9 @@
 //! **Invariant: pure extraction projections win.** `PushDownFilter` does not
 //! move a filter below a pure extraction projection, so the plan above is the
 //! final plan. `PushDownLeafProjections` keeps moving such a projection through
-//! a filter, which is how the projection reaches the scan.
+//! a filter, which is how the projection reaches the scan. A projection that
+//! also computes an expression that stays in place, under an extraction alias or
+//! not, is not pure: the filter goes below it, and only the leaves follow.
 //!
 //! The reason is that the extraction projection is the node a source absorbs.
 //! A Parquet scan merges it into the file projection and reads only the struct
