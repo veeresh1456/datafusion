@@ -1050,6 +1050,7 @@ fn split_and_push_projection(
             proj_exprs_captured += 1;
         } else if let Expr::Alias(alias) = expr
             && alias.name.starts_with(EXTRACTED_EXPR_PREFIX)
+            && alias.expr.placement().should_push_to_leaves()
         {
             // Insert the full Alias expression as the key so that
             // distinct alias names don't collide in the IndexMap.
@@ -1065,9 +1066,20 @@ fn split_and_push_projection(
             recovery_exprs.push(Expr::Column(Column::new_unqualified(&alias_name)));
             proj_exprs_captured += 1;
         } else {
-            // Everything else: run through routing_extract
+            // Everything else: run through routing_extract. So does an extracted
+            // alias whose expression is no longer pushable: a merge replaced its
+            // column with the definition of an input projection, which must not
+            // run on the rows that a node below (a filter, a join, a limit)
+            // removes, as it may fail on them. Only the leaf expressions inside
+            // it move.
+            let to_route = match expr {
+                Expr::Alias(alias) if alias.name.starts_with(EXTRACTED_EXPR_PREFIX) => {
+                    alias.expr.as_ref().clone()
+                }
+                _ => expr.clone(),
+            };
             let transformed =
-                routing_extract(expr.clone(), &mut extractors, &input_column_sets)?;
+                routing_extract(to_route, &mut extractors, &input_column_sets)?;
             if transformed.transformed {
                 has_new_extractions = true;
             }
@@ -4057,6 +4069,40 @@ mod tests {
             &no_columns,
             &child
         ));
+        Ok(())
+    }
+
+    /// A leaf expression over a column that an input projection computes takes
+    /// the column's definition along when it merges into that projection. The
+    /// definition stays above the filter below it, as it may fail on the rows the
+    /// filter removes; a leaf expression inside it still moves.
+    #[test]
+    fn test_inlined_definition_stays_above_filter() -> Result<()> {
+        let kept = ScalarUDF::new_from_impl(
+            PlacementTestUDF::new().with_placement(ExpressionPlacement::KeepInPlace),
+        );
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .filter(col("id").gt(lit(0u32)))?
+            .project(vec![
+                kept.call(vec![get_field_like(col("user"), "a")]).alias("b"),
+            ])?
+            .project(vec![get_field_like(col("b"), "x")])?
+            .build()?;
+
+        let ctx = OptimizerContext::new().with_max_passes(3);
+        let optimizer = Optimizer::with_rules(vec![
+            Arc::new(ExtractLeafExpressions::new()),
+            Arc::new(PushDownLeafProjections::new()),
+        ]);
+        let optimized = optimizer.optimize(plan, &ctx, |_, _| {})?.to_string();
+
+        let (above, below) = optimized.split_once("Filter:").expect("a filter");
+        assert!(above.contains("keep_in_place_udf("), "{optimized}");
+        assert!(!below.contains("keep_in_place_udf("), "{optimized}");
+        assert!(
+            below.contains("get_field_like(test.user, Utf8(\"a\"))"),
+            "{optimized}"
+        );
         Ok(())
     }
 
