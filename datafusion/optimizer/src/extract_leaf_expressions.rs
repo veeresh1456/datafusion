@@ -4072,8 +4072,8 @@ mod tests {
         Ok(())
     }
 
-    /// A leaf expression over a column that an input projection computes takes
-    /// the column's definition along when it merges into that projection. The
+    /// A leaf expression over a column that a subquery computes takes the
+    /// column's definition along when it merges into its projection. The
     /// definition stays above the filter below it, as it may fail on the rows the
     /// filter removes; a leaf expression inside it still moves.
     #[test]
@@ -4086,7 +4086,8 @@ mod tests {
             .project(vec![
                 kept.call(vec![get_field_like(col("user"), "a")]).alias("b"),
             ])?
-            .project(vec![get_field_like(col("b"), "x")])?
+            .alias("q")?
+            .project(vec![get_field_like(col("q.b"), "x")])?
             .build()?;
 
         let ctx = OptimizerContext::new().with_max_passes(3);
