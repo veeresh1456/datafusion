@@ -1551,6 +1551,15 @@ fn rewrite_projection(
     // undo the push-down, creating an infinite loop that runs until the
     // iteration limit is hit).
     //
+    // A cheap expression is pushable after all where the projection also
+    // computes one that stays in place: that one must not run on the rows the
+    // filter removes, as it may fail on them. There is no loop, as such a
+    // projection can't follow the filter down.
+    let keeps_in_place = projection
+        .expr
+        .iter()
+        .any(|expr| expr.placement() == ExpressionPlacement::KeepInPlace);
+
     // Keyed by the output column rather than its flat name, for the reason
     // given on `replace_cols_by_column`. `EliminateGroupByConstant` can leave a
     // projection that outputs both `t.a` and `CAST(t.a AS ...)` under that one
@@ -1564,7 +1573,8 @@ fn rewrite_projection(
         })
         .partition(|(_, value)| {
             value.is_volatile()
-                || value.placement() == ExpressionPlacement::MoveTowardsLeafNodes
+                || (!keeps_in_place
+                    && value.placement() == ExpressionPlacement::MoveTowardsLeafNodes)
         });
 
     let mut push_predicates = vec![];
@@ -1760,7 +1770,8 @@ mod tests {
         ColumnarValue, ExprFunctionExt, Extension, LogicalPlanBuilder,
         ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, TableScan,
         TableSource, TableType, UserDefinedLogicalNodeCore, Volatility,
-        WindowFunctionDefinition, col, exists, in_list, in_subquery, lit, out_ref_col,
+        WindowFunctionDefinition, cast, col, exists, in_list, in_subquery, lit,
+        out_ref_col,
     };
 
     use crate::OptimizerContext;
@@ -4819,6 +4830,39 @@ mod tests {
             TableScan: test, full_filters=[test.b > Int64(5)]
         "
         )
+    }
+
+    /// A filter on a MoveTowardsLeafNodes column goes below a projection that also
+    /// computes an expression that stays in place (a cast, which may fail on a row
+    /// the filter removes), and the leaf rules leave it there.
+    #[test]
+    fn filter_on_leaf_column_pushed_below_kept_expression() -> Result<()> {
+        // The source absorbs no filter, so the `Filter` node stays in the plan.
+        let scan = table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Unsupported,
+            vec![],
+            None,
+        )?;
+        let plan = scan
+            .project(vec![
+                leaf_udf_expr(col("a")).alias("val"),
+                cast(leaf_udf_expr(col("b")), DataType::Int8).alias("n"),
+            ])?
+            .alias("q")?
+            .filter(col("q.val").gt(lit(150u32)))?
+            .project(vec![col("q.n")])?
+            .build()?;
+
+        let optimized = Optimizer::new()
+            .optimize(plan.clone(), &OptimizerContext::new(), observe)?
+            .to_string();
+        let (above, below) = optimized.split_once("Filter:").expect("a filter");
+        assert!(above.contains("CAST("), "{optimized}");
+        assert!(!below.contains("CAST("), "{optimized}");
+
+        let passes = rules_that_changed_plan_per_pass(plan)?;
+        assert_eq!(passes.last(), Some(&vec![]), "{passes:?}");
+        Ok(())
     }
 
     /// A filter is not moved below a pure extraction projection, even when its
