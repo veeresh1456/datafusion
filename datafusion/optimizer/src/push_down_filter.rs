@@ -1537,7 +1537,17 @@ fn rewrite_projection(
     //
     // See the module documentation of `extract_leaf_expressions` for the
     // full statement of the invariant.
-    if is_pure_extraction_projection(&projection.expr) {
+    //
+    // That holds for cheap expressions alone. Where the projection computes one
+    // that stays in place, under an extraction alias too (a merge can put a
+    // column's definition there), that one must not run on the rows the filter
+    // removes, as it may fail on them. There is no loop, as such a projection
+    // can't follow the filter down.
+    let keeps_in_place = projection
+        .expr
+        .iter()
+        .any(|expr| expr.placement() == ExpressionPlacement::KeepInPlace);
+    if !keeps_in_place && is_pure_extraction_projection(&projection.expr) {
         return Ok((
             Transformed::no(LogicalPlan::Projection(projection)),
             predicates,
@@ -1551,15 +1561,9 @@ fn rewrite_projection(
     // undo the push-down, creating an infinite loop that runs until the
     // iteration limit is hit).
     //
-    // A cheap expression is pushable after all where the projection also
-    // computes one that stays in place: that one must not run on the rows the
-    // filter removes, as it may fail on them. There is no loop, as such a
-    // projection can't follow the filter down.
-    let keeps_in_place = projection
-        .expr
-        .iter()
-        .any(|expr| expr.placement() == ExpressionPlacement::KeepInPlace);
-
+    // A cheap expression is pushable after all where the projection keeps
+    // another in place (`keeps_in_place`).
+    //
     // Keyed by the output column rather than its flat name, for the reason
     // given on `replace_cols_by_column`. `EliminateGroupByConstant` can leave a
     // projection that outputs both `t.a` and `CAST(t.a AS ...)` under that one
@@ -1778,7 +1782,7 @@ mod tests {
     use crate::assert_optimized_plan_eq_snapshot;
     use crate::optimizer::Optimizer;
     use crate::simplify_expressions::SimplifyExpressions;
-    use crate::test::udfs::leaf_udf_expr;
+    use crate::test::udfs::{get_field_like, leaf_udf_expr};
     use crate::test::*;
     use datafusion_expr::test::function_stub::{count, sum};
     use insta::assert_snapshot;
@@ -4838,30 +4842,43 @@ mod tests {
     #[test]
     fn filter_on_leaf_column_pushed_below_kept_expression() -> Result<()> {
         // The source absorbs no filter, so the `Filter` node stays in the plan.
-        let scan = table_scan_with_pushdown_provider_builder(
-            TableProviderFilterPushDown::Unsupported,
-            vec![],
-            None,
-        )?;
-        let plan = scan
+        let scan = || {
+            table_scan_with_pushdown_provider_builder(
+                TableProviderFilterPushDown::Unsupported,
+                vec![],
+                None,
+            )
+        };
+        let beside = scan()?.project(vec![
+            leaf_udf_expr(col("a")).alias("val"),
+            cast(leaf_udf_expr(col("b")), DataType::Int8).alias("n"),
+        ])?;
+        // Both columns are cheap reads until the leaf rules merge them with the
+        // definitions of `p`: one is then a read of the cast.
+        let further_out = scan()?
+            .project(vec![col("a"), cast(col("b"), DataType::Int8).alias("n")])?
+            .alias("p")?
             .project(vec![
-                leaf_udf_expr(col("a")).alias("val"),
-                cast(leaf_udf_expr(col("b")), DataType::Int8).alias("n"),
-            ])?
-            .alias("q")?
-            .filter(col("q.val").gt(lit(150u32)))?
-            .project(vec![col("q.n")])?
-            .build()?;
+                leaf_udf_expr(col("p.a")).alias("val"),
+                get_field_like(col("p.n"), "x").alias("n"),
+            ])?;
+        for subquery in [beside, further_out] {
+            let plan = subquery
+                .alias("q")?
+                .filter(col("q.val").gt(lit(150u32)))?
+                .project(vec![col("q.n")])?
+                .build()?;
 
-        let optimized = Optimizer::new()
-            .optimize(plan.clone(), &OptimizerContext::new(), observe)?
-            .to_string();
-        let (above, below) = optimized.split_once("Filter:").expect("a filter");
-        assert!(above.contains("CAST("), "{optimized}");
-        assert!(!below.contains("CAST("), "{optimized}");
+            let optimized = Optimizer::new()
+                .optimize(plan.clone(), &OptimizerContext::new(), observe)?
+                .to_string();
+            let (above, below) = optimized.split_once("Filter:").expect("a filter");
+            assert!(above.contains("CAST("), "{optimized}");
+            assert!(!below.contains("CAST("), "{optimized}");
 
-        let passes = rules_that_changed_plan_per_pass(plan)?;
-        assert_eq!(passes.last(), Some(&vec![]), "{passes:?}");
+            let passes = rules_that_changed_plan_per_pass(plan)?;
+            assert_eq!(passes.last(), Some(&vec![]), "{passes:?}");
+        }
         Ok(())
     }
 
