@@ -492,6 +492,10 @@ impl Statistics {
     /// For example, if we had statistics for columns `{"a", "b", "c"}`,
     /// projecting to `vec![2, 1]` would return statistics for columns `{"c",
     /// "b"}`.
+    ///
+    /// A known `total_byte_size` becomes the sum of the projected columns'
+    /// `byte_size`, or stays as it was, an upper bound, if one of them is
+    /// unknown.
     pub fn project(self, projection: Option<&impl AsRef<[usize]>>) -> Self {
         let projection = projection.map(AsRef::as_ref);
         self.project_impl(projection)
@@ -533,6 +537,16 @@ impl Statistics {
                     .column_statistics
                     .push(self.column_statistics[prev_idx].clone()),
             }
+        }
+
+        let projected_byte_size = self
+            .column_statistics
+            .iter()
+            .fold(Precision::Exact(0usize), |sum, col| sum.add(&col.byte_size));
+        if self.total_byte_size != Precision::Absent
+            && projected_byte_size != Precision::Absent
+        {
+            self.total_byte_size = projected_byte_size;
         }
 
         self
@@ -1537,10 +1551,11 @@ mod tests {
 
     // Make a Statistics structure with the specified null counts for each column
     fn make_stats(counts: impl IntoIterator<Item = usize>) -> Statistics {
+        let column_statistics: Vec<_> = counts.into_iter().map(col_stats_i64).collect();
         Statistics {
             num_rows: Precision::Exact(42),
-            total_byte_size: Precision::Exact(500),
-            column_statistics: counts.into_iter().map(col_stats_i64).collect(),
+            total_byte_size: Precision::Exact(800 * column_statistics.len()),
+            column_statistics,
         }
     }
 

@@ -793,7 +793,12 @@ impl ProjectionExprs {
             };
             column_statistics.push(col_stats);
         }
-        stats.calculate_total_byte_size(output_schema);
+        stats.total_byte_size = projected_total_byte_size(
+            &self.exprs,
+            &stats,
+            &column_statistics,
+            output_schema,
+        );
         stats.column_statistics = column_statistics;
         Ok(stats)
     }
@@ -850,6 +855,43 @@ impl ProjectionExprs {
                 .downcast_ref::<Column>()
                 .is_some_and(|projected| projected == column)
         })
+    }
+}
+
+/// The bytes of a projection's output: the sum of its columns'. A column of
+/// fixed width takes that width a row, any other its own `byte_size`.
+///
+/// Where a `byte_size` is unknown, the input's total still bounds the columns
+/// taken over unchanged, and is kept as inexact. It says nothing of a computed
+/// value, which may be a small part of a wide column or larger than its inputs:
+/// the total is then unknown.
+fn projected_total_byte_size(
+    exprs: &[ProjectionExpr],
+    input_stats: &Statistics,
+    column_statistics: &[ColumnStatistics],
+    output_schema: &Schema,
+) -> Precision<usize> {
+    let mut total = Precision::Exact(0usize);
+    for ((proj_expr, col_stats), field) in exprs
+        .iter()
+        .zip(column_statistics)
+        .zip(output_schema.fields())
+    {
+        let byte_size = match field.data_type().primitive_width() {
+            Some(width) => input_stats.num_rows.multiply(&Precision::Exact(width)),
+            None => col_stats.byte_size,
+        };
+        if byte_size == Precision::Absent
+            && proj_expr.expr.downcast_ref::<Column>().is_none()
+        {
+            return Precision::Absent;
+        }
+        total = total.add(&byte_size);
+    }
+    if total == Precision::Absent {
+        input_stats.total_byte_size.to_inexact()
+    } else {
+        total
     }
 }
 
@@ -3318,6 +3360,69 @@ pub(crate) mod tests {
             output_stats.column_statistics[1].distinct_count,
             Precision::Exact(1)
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_statistics_total_byte_size() -> Result<()> {
+        let input_schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new("doc", DataType::Utf8, false),
+        ]);
+        let input_stats = |name_bytes| Statistics {
+            num_rows: Precision::Exact(10),
+            total_byte_size: Precision::Inexact(100_000),
+            column_statistics: vec![
+                ColumnStatistics::new_unknown(),
+                ColumnStatistics::new_unknown().with_byte_size(name_bytes),
+                ColumnStatistics::new_unknown()
+                    .with_byte_size(Precision::Inexact(99_000)),
+            ],
+        };
+        let column =
+            |name, index| -> Arc<dyn PhysicalExpr> { Arc::new(Column::new(name, index)) };
+        let concat = |name, index| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                column(name, index),
+                Operator::StringConcat,
+                column(name, index),
+            ))
+        };
+        let known = Precision::Inexact(200);
+        for (name_bytes, exprs, expected) in [
+            // A column left out takes its bytes with it.
+            (
+                known,
+                vec![column("id", 0), column("name", 1)],
+                Precision::Inexact(280),
+            ),
+            // The input's total bounds a column of unknown size.
+            (
+                Precision::Absent,
+                vec![column("id", 0), column("name", 1)],
+                Precision::Inexact(100_000),
+            ),
+            // It doesn't bound a computed value.
+            (
+                known,
+                vec![column("id", 0), concat("doc", 2)],
+                Precision::Absent,
+            ),
+        ] {
+            let projection = ProjectionExprs::new(
+                exprs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, expr)| ProjectionExpr::new(expr, format!("c{i}"))),
+            );
+            let output_stats = projection.project_statistics(
+                input_stats(name_bytes),
+                &projection.project_schema(&input_schema)?,
+            )?;
+            assert_eq!(output_stats.total_byte_size, expected);
+        }
 
         Ok(())
     }
