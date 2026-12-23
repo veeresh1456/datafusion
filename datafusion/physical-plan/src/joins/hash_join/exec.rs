@@ -12485,7 +12485,7 @@ mod tests {
         let right = TestMemoryExec::try_new(&[right], schema, None)?
             .try_with_sort_information(vec![ordering])?;
         let right = Arc::new(TestMemoryExec::update_cache(&Arc::new(right)));
-        Ok((left, right))
+        Ok((left as _, right as _))
     }
 
     fn unique_key_join(
