@@ -601,14 +601,16 @@ fn estimate_join_cardinality(
                 null_equality,
                 null_matches,
             );
+            scale_join_byte_sizes(&mut left_column_statistics, &left_side);
+            scale_join_byte_sizes(&mut right_column_statistics, &right_side);
 
             Some(PartialJoinStatistics {
                 num_rows: inner_rows
                     .saturating_add(unmatched_left)
                     .saturating_add(unmatched_right),
                 total_byte_size: Precision::Absent,
-                // Apart from the null counts estimated above, we just combine
-                // the existing statistics, which might yield subpar results
+                // Apart from the null counts and byte sizes estimated above, we
+                // just combine the existing statistics, which might yield subpar results
                 // (although it is true, esp regarding min/max). For a better
                 // estimation, we need filter selectivity analysis first.
                 column_statistics: left_column_statistics
@@ -926,6 +928,19 @@ fn estimate_join_null_counts(
     }
 }
 
+/// Estimates the bytes of one side's columns in the output of a join that keeps
+/// both sides' columns, from the rows that carry the side's values.
+fn scale_join_byte_sizes(
+    column_statistics: &mut [ColumnStatistics],
+    side: &JoinSideRows,
+) {
+    for column_stats in column_statistics {
+        column_stats.byte_size = side.input.map_or(Precision::Absent, |rows| {
+            scale_subset_count(column_stats.byte_size, rows, side.own)
+        });
+    }
+}
+
 // Scale a column-level count to an estimated row subset. Rounding up keeps a
 // small non-zero count from disappearing solely because the subset is small.
 fn scale_subset_count(
@@ -938,8 +953,9 @@ fn scale_subset_count(
             if input_num_rows == 0 {
                 0
             } else {
-                (count as u128 * output_num_rows as u128).div_ceil(input_num_rows as u128)
-                    as usize
+                let scaled = (count as u128 * output_num_rows as u128)
+                    .div_ceil(input_num_rows as u128);
+                usize::try_from(scaled).unwrap_or(usize::MAX)
             }
         }
         Precision::Absent => return Precision::Absent,
@@ -3768,6 +3784,37 @@ mod tests {
             column_stats.null_count = Absent;
         }
         column_statistics
+    }
+
+    #[test]
+    fn test_join_scales_column_byte_sizes() {
+        let join_on = vec![(
+            Arc::new(Column::new("l_key", 0)) as _,
+            Arc::new(Column::new("r_key", 0)) as _,
+        )];
+        let stats = |rows, distinct, bytes| {
+            create_stats(
+                Some(rows),
+                vec![
+                    create_column_stats(Absent, Absent, Inexact(distinct), Exact(0))
+                        .with_byte_size(Exact(bytes)),
+                ],
+                false,
+            )
+        };
+        // 10 wide rows, each matched by 100 of the 1,000 others.
+        let result = estimate_join_cardinality(
+            &JoinType::Inner,
+            stats(10, 10, 5_000),
+            stats(1_000, 10, 8_000),
+            &join_on,
+            NullEquality::NullEqualsNothing,
+        )
+        .expect("join cardinality should be estimated");
+
+        assert_eq!(result.num_rows, 1_000);
+        assert_eq!(result.column_statistics[0].byte_size, Inexact(500_000));
+        assert_eq!(result.column_statistics[1].byte_size, Inexact(8_000));
     }
 
     #[test]
