@@ -8,8 +8,8 @@ use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::Transformed;
 use datafusion_common::{DFSchema, assert_or_internal_err};
 use datafusion_common::{NullEquality, Result};
-use datafusion_expr::utils::split_conjunction_owned;
 use datafusion_expr::utils::{can_hash, find_valid_equijoin_key_pair};
+use datafusion_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, Join, LogicalPlan, Operator};
 // equijoin predicate
 type EquijoinPredicate = (Expr, Expr);
@@ -253,7 +253,7 @@ fn split_op_and_other_join_predicates(
         }
     }
 
-    let result_filter = accum_filters.into_iter().reduce(Expr::and);
+    let result_filter = conjunction(accum_filters);
     Ok((accum_join_keys, result_filter))
 }
 

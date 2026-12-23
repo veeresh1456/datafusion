@@ -25,7 +25,7 @@ use crate::logical_plan::{
 };
 use crate::select_expr::SelectExpr;
 use crate::utils::{
-    Columnizer, can_hash, check_all_columns_from_schema, compare_sort_expr,
+    Columnizer, can_hash, check_all_columns_from_schema, compare_sort_expr, conjunction,
     expand_qualified_wildcard, expand_wildcard, expr_to_columns,
     find_valid_equijoin_key_pair, group_window_expr_by_sort_keys,
     passthrough_field_index, split_conjunction_owned,
@@ -1153,7 +1153,7 @@ impl LogicalPlanBuilder {
         join_type: JoinType,
         on_exprs: impl IntoIterator<Item = Expr>,
     ) -> Result<Self> {
-        let filter = on_exprs.into_iter().reduce(Expr::and);
+        let filter = conjunction(on_exprs);
 
         self.join_detailed(
             right,

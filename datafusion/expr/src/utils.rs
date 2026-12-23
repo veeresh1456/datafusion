@@ -1430,6 +1430,9 @@ fn split_binary_impl<'a>(
 ///
 /// Returns None if the filters array is empty.
 ///
+/// The filters keep their order, in a balanced tree: `n` of them are `log2(n)`
+/// deep.
+///
 /// # Example
 /// ```
 /// # use datafusion_expr::{col, lit};
@@ -1444,7 +1447,7 @@ fn split_binary_impl<'a>(
 /// assert_eq!(conjunction(split), Some(expr));
 /// ```
 pub fn conjunction(filters: impl IntoIterator<Item = Expr>) -> Option<Expr> {
-    filters.into_iter().reduce(Expr::and)
+    balanced(filters.into_iter().collect(), Expr::and)
 }
 
 /// Combines an array of filter expressions into a single filter
@@ -1452,6 +1455,9 @@ pub fn conjunction(filters: impl IntoIterator<Item = Expr>) -> Option<Expr> {
 /// logical OR.
 ///
 /// Returns None if the filters array is empty.
+///
+/// The filters keep their order, in a balanced tree: `n` of them are `log2(n)`
+/// deep.
 ///
 /// # Example
 /// ```
@@ -1467,7 +1473,24 @@ pub fn conjunction(filters: impl IntoIterator<Item = Expr>) -> Option<Expr> {
 /// assert_eq!(disjunction(split), Some(expr));
 /// ```
 pub fn disjunction(filters: impl IntoIterator<Item = Expr>) -> Option<Expr> {
-    filters.into_iter().reduce(Expr::or)
+    balanced(filters.into_iter().collect(), Expr::or)
+}
+
+/// Joins `terms` in pairs, then the pairs, until one is left. A tree with a level
+/// for each term overflows the stack of the passes that recurse over it.
+fn balanced(mut terms: Vec<Expr>, join: fn(Expr, Expr) -> Expr) -> Option<Expr> {
+    while terms.len() > 1 {
+        let mut joined = Vec::with_capacity(terms.len().div_ceil(2));
+        let mut rest = terms.into_iter();
+        while let Some(left) = rest.next() {
+            joined.push(match rest.next() {
+                Some(right) => join(left, right),
+                None => left,
+            });
+        }
+        terms = joined;
+    }
+    terms.pop()
 }
 
 /// Returns a new [LogicalPlan] that filters the output of  `plan` with a
@@ -2088,6 +2111,20 @@ mod tests {
 
         // which is different than `A OR (B OR C)`
         assert_ne!(expr, Some(col("a").or(col("b").or(col("c")))));
+    }
+
+    #[test]
+    fn test_conjunction_and_disjunction_are_balanced() {
+        let terms = || ["a", "b", "c", "d", "e"].map(col);
+
+        // `[A, B, C, D, E]` --> `((A AND B) AND (C AND D)) AND E`
+        let [a, b, c, d, e] = terms();
+        let expected = a.and(b).and(c.and(d)).and(e);
+        assert_eq!(conjunction(terms()), Some(expected.clone()));
+        assert_eq!(split_conjunction_owned(expected), terms());
+
+        let [a, b, c, d, e] = terms();
+        assert_eq!(disjunction(terms()), Some(a.or(b).or(c.or(d)).or(e)));
     }
 
     #[test]
