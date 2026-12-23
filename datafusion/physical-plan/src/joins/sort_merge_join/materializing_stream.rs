@@ -1162,7 +1162,7 @@ impl MaterializingSortMergeJoinStream {
     /// freeze per streamed batch would read it again each time.
     fn release_read_back_batches(&mut self) {
         let tail = self.buffered_data.batches.len().saturating_sub(1);
-        for idx in std::mem::take(&mut self.read_back) {
+        for idx in take(&mut self.read_back) {
             if idx == tail {
                 self.read_back.push(idx);
                 continue;

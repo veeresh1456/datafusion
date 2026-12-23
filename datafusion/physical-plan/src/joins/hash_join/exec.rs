@@ -3769,7 +3769,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     result,
-                    Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+                    Err(DataFusionError::ResourcesExhausted(_))
                 ));
                 assert_eq!(reservation.size(), 0);
                 assert_eq!(metrics.build_mem_used.value(), 0);
