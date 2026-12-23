@@ -19,4 +19,5 @@ mod inlist_builder;
 mod not_in;
 mod partitioned_hash_eval;
 mod shared_bounds;
+mod sort_merge_fallback;
 mod stream;

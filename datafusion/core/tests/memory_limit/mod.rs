@@ -7,6 +7,7 @@
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
 
+mod hash_join_sort_merge_fallback;
 mod nlj_spill_unmatched;
 mod repartition_mem_limit;
 mod union_nullable_spill;

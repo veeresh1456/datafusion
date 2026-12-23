@@ -249,7 +249,7 @@ impl SortConcurrency {
 ///
 ///  in_mem_batches
 /// ```
-struct ExternalSorter {
+pub(crate) struct ExternalSorter {
     // ========================================================================
     // PROPERTIES:
     // Fields that define the sorter's configuration and remain constant
@@ -437,7 +437,7 @@ impl ExternalSorter {
     /// Appends an unsorted [`RecordBatch`] to `in_mem_batches`
     ///
     /// Updates memory usage metrics, and possibly triggers spilling to disk
-    async fn insert_batch(&mut self, input: RecordBatch) -> Result<()> {
+    pub(crate) async fn insert_batch(&mut self, input: RecordBatch) -> Result<()> {
         if input.num_rows() == 0 {
             return Ok(());
         }
@@ -463,7 +463,7 @@ impl ExternalSorter {
     ///
     /// 2. A combined streaming merge incorporating both in-memory
     ///    batches and data from spill files on disk.
-    async fn sort(&mut self) -> Result<SendableRecordBatchStream> {
+    pub(crate) async fn sort(&mut self) -> Result<SendableRecordBatchStream> {
         let stream = self.sorted_stream().await?;
         // A merged batch's view columns keep the whole data buffers of every
         // run its rows came from, and a downstream merge charges them all.
@@ -560,6 +560,11 @@ impl ExternalSorter {
         self.metrics.spill_metrics.spill_file_count.value()
     }
 
+    /// The spill metrics of this sorter.
+    pub(crate) fn spill_metrics(&self) -> &SpillMetrics {
+        &self.metrics.spill_metrics
+    }
+
     /// Appending globally sorted batches to the in-progress spill file, and clears
     /// the `globally_sorted_batches` (also its memory reservation) afterwards.
     async fn consume_and_spill_append(
@@ -620,7 +625,7 @@ impl ExternalSorter {
         Ok(())
     }
 
-    async fn abort_in_progress_spill(&mut self) {
+    pub(crate) async fn abort_in_progress_spill(&mut self) {
         if let Some((in_progress_file, _)) = &mut self.in_progress_spill_file
             && let Err(error) = in_progress_file.abort_async().await
         {
