@@ -56,6 +56,7 @@
 //! [`PartitionMode::Partitioned`]: crate::joins::PartitionMode::Partitioned
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use crate::SendableRecordBatchStream;
 use crate::expressions::PhysicalSortExpr;
@@ -222,7 +223,7 @@ fn new_sorter(
     // the sorted rows as output rows of the join. `finish_sort` copies its
     // spills to the join's spill metrics.
     let sorter_metrics = ExecutionPlanMetricsSet::new();
-    ExternalSorter::new(
+    let sorter = ExternalSorter::new(
         ctx.partition,
         schema,
         ordering,
@@ -232,7 +233,14 @@ fn new_sorter(
         session_config.spill_compression(),
         &sorter_metrics,
         ctx.context.runtime_env(),
-    )
+    )?;
+    // The sorts of both sides merge at once, but each seats its runs only when
+    // the join first polls it. Until then the other may hold nothing in the pool,
+    // so the first would take it for its own and seat every run that fits. Count
+    // the other sort as one still to come, as a `SortExec` counts its partitions:
+    // a merge then leaves as much memory as it takes beyond its first two runs.
+    let sorts = 2;
+    Ok(sorter.with_partitions_reading_input(Arc::new(AtomicUsize::new(sorts)), sorts))
 }
 
 /// The sorted output of every row `sorter` holds.

@@ -406,7 +406,7 @@ impl ExternalSorter {
 
     /// Share the count of partitions still reading their input with the
     /// other `partitions` of this sort. Both include this partition.
-    fn with_partitions_reading_input(
+    pub(crate) fn with_partitions_reading_input(
         mut self,
         reading: Arc<AtomicUsize>,
         partitions: usize,
