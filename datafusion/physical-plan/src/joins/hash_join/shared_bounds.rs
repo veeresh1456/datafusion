@@ -741,6 +741,7 @@ impl SharedBuildAccumulator {
         // one membership filter below; `None` once a partition cannot be merged.
         let mut members = Some(Vec::with_capacity(partitions.len()));
         let mut merged_bounds: Option<PartitionBounds> = None;
+        let mut has_unknown_membership = false;
 
         for (partition_id, partition) in partitions.into_iter().enumerate() {
             match partition {
@@ -758,6 +759,8 @@ impl SharedBuildAccumulator {
                 }) => {
                     real_partition_ids.push(partition_id);
                     keys_have_null |= partition_keys_have_null;
+                    has_unknown_membership |=
+                        matches!(pushdown, PushdownStrategy::Unknown);
                     let mergeable = match &pushdown {
                         PushdownStrategy::Map(map, _) => {
                             let map: &Map = map;
@@ -890,11 +893,23 @@ impl SharedBuildAccumulator {
                 )) as Arc<dyn PhysicalExpr>
             };
 
-            Arc::new(CaseExpr::try_new(
+            let routed = Arc::new(CaseExpr::try_new(
                 Some(routing_expr),
                 branches,
                 Some(lit(has_canceled_unknown)),
-            )?)
+            )?) as Arc<dyn PhysicalExpr>;
+
+            // Statistics and page indexes cannot be pruned through the `CASE`.
+            // A partition that fell back to a sort-merge join has nothing but its
+            // bounds to prune by, so state the bounds of all partitions beside it.
+            let bounds = merged_bounds
+                .filter(|_| has_unknown_membership && !has_canceled_unknown)
+                .and_then(|bounds| create_bounds_predicate(&self.on_right, &bounds));
+            match bounds {
+                Some(bounds) => Arc::new(BinaryExpr::new(bounds, Operator::And, routed))
+                    as Arc<dyn PhysicalExpr>,
+                None => routed,
+            }
         };
 
         self.dynamic_filter
@@ -1611,6 +1626,37 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// Statistics are not pruned through the routing `CASE`, so the bounds of all
+    /// partitions stand beside it once a partition has nothing but bounds.
+    #[test]
+    fn partitioned_unknown_membership_states_all_bounds_outside_the_case() {
+        let filter = |statuses| {
+            let acc = make_partitioned_expr_accumulator_for_test(2);
+            acc.build_filter(FinalizeInput::Partitioned(statuses))
+                .unwrap();
+            current_expr(&acc)
+        };
+
+        let mixed = filter(vec![
+            reported(PushdownStrategy::Unknown, bounds(10, 20)),
+            reported(in_list(&[2]), bounds(2, 2)),
+        ]);
+        let mixed = mixed.downcast_ref::<BinaryExpr>().unwrap();
+        assert_eq!(mixed.op(), &Operator::And);
+        assert_eq!(
+            mixed.left().to_string(),
+            "probe_key@0 >= 2 AND probe_key@0 <= 20"
+        );
+        assert!(mixed.right().is::<CaseExpr>());
+
+        // A canceled partition may hold any key.
+        let canceled = filter(vec![
+            reported(PushdownStrategy::Unknown, bounds(10, 20)),
+            PartitionStatus::CanceledUnknown,
+        ]);
+        assert!(canceled.is::<CaseExpr>());
     }
 
     #[test]
