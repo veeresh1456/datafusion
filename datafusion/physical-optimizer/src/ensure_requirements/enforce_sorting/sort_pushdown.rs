@@ -25,7 +25,7 @@ use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::joins::utils::{
     ColumnIndex, calculate_join_output_ordering,
 };
-use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode, SortMergeJoinExec};
+use datafusion_physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_physical_plan::repartition::RepartitionExec;
@@ -1149,13 +1149,6 @@ fn handle_hash_join(
     // If the plan has no children or does not maintain the right side ordering,
     // return early:
     if !plan.maintains_input_order()[1] {
-        return Ok(None);
-    }
-
-    // A partitioned join whose build side does not fit in memory finishes as a
-    // sort-merge join, which sorts the probe side on the join keys. A sort moved
-    // below it would be done again on its output.
-    if plan.partition_mode() == &PartitionMode::Partitioned {
         return Ok(None);
     }
 

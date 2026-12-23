@@ -268,38 +268,6 @@ async fn test_propagate_in_right_mark_join() -> Result<()> {
     Ok(())
 }
 
-/// A partitioned join can finish as a sort-merge join, which would undo an order
-/// its probe side was sorted into: the sort stays above the join.
-#[tokio::test]
-async fn test_sort_stays_above_partitioned_hash_join() -> Result<()> {
-    let left_schema = create_test_schema2()?;
-    let right_schema = create_test_schema3()?;
-    let on = vec![(
-        Arc::new(Column::new_with_schema("col_a", &left_schema)?) as _,
-        Arc::new(Column::new_with_schema("c", &right_schema)?) as _,
-    )];
-    let join = hash_join_exec(
-        memory_exec(&left_schema),
-        parquet_exec(right_schema),
-        on,
-        None,
-        &JoinType::Inner,
-    )?;
-    let physical_plan = sort_exec([sort_expr("a", &join.schema())].into(), join);
-
-    let mut config = ConfigOptions::new();
-    config.execution.target_partitions = 10;
-    let optimized = EnsureRequirements::new().optimize(physical_plan, &config)?;
-    let plan = displayable(optimized.as_ref()).indent(true).to_string();
-    let position = |node: &str| plan.find(node).unwrap_or_else(|| panic!("{plan}"));
-    assert_eq!(plan.matches("SortExec: ").count(), 1, "{plan}");
-    assert!(
-        position("SortExec: ") < position("HashJoinExec: mode=Partitioned"),
-        "{plan}"
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn test_hash_join_interleaved_projection_preserves_parent_sort() -> Result<()> {
     let left_schema = create_test_schema()?;

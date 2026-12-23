@@ -44,11 +44,13 @@
 //!
 //! # Output order
 //!
-//! A merge emits join-key order. A join that promises its probe side's order
-//! therefore sorts the fallback's output on the promised order again. The
-//! planner no longer relies on that promise to move an `ORDER BY` below a
-//! partitioned join; what is left are probe sides that are ordered anyway, such
-//! as a window's output.
+//! A merge emits join-key order. A join that promises its probe side's order,
+//! which the planner relies on when it moves an `ORDER BY` below the join,
+//! therefore sorts the fallback's output on the promised order again, before
+//! the join's limit. That order is the join's `output_ordering`, computed from
+//! the probe side as it executes: all the orderings the join promises, one after
+//! another. As the rows can hold all of them at once, sorting on one after
+//! another gives them all.
 //!
 //! [`HashJoinExec`]: super::HashJoinExec
 //! [`PartitionMode::Partitioned`]: crate::joins::PartitionMode::Partitioned
