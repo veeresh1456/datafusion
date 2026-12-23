@@ -12548,7 +12548,7 @@ mod tests {
     #[tokio::test]
     async fn sort_merge_fallback_beside_a_partition_that_fits() -> Result<()> {
         let (left, right) = unique_key_inputs(320, true)?;
-        let mut build_keys = std::collections::HashSet::new();
+        let mut build_keys = std::collections::HashSet::<i32>::new();
         let left_batches =
             common::collect(left.execute(0, Arc::new(TaskContext::default()))?).await?;
         for batch in &left_batches {
@@ -12705,6 +12705,23 @@ mod tests {
         }
         assert_eq!(fallbacks(&join), expected_fallbacks);
         assert_eq!(sorted_rows(&actual), sorted_rows(&expected));
+        Ok(())
+    }
+
+    /// A fallen-back join dropped after its first output batch, as a cancelled
+    /// query's is, holds no memory.
+    #[tokio::test]
+    async fn sort_merge_fallback_dropped_mid_merge_holds_no_memory() -> Result<()> {
+        let (left, right) = unique_key_inputs(320, false)?;
+        let join = unique_key_join(&left, &right, JoinType::Left)?;
+        let (task_ctx, pool) = spill_line_context(32 * 1024, 0)?;
+        let mut stream = join.execute(0, task_ctx)?;
+        assert!(stream.next().await.transpose()?.is_some());
+        assert_eq!(fallbacks(&join), 1);
+        assert!(pool.reserved() > 0);
+
+        drop(stream);
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 
