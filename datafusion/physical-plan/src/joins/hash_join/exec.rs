@@ -24,7 +24,8 @@ use crate::joins::hash_join::shared_bounds::{
     ColumnBounds, PartitionBounds, PushdownStrategy, SharedBuildAccumulator,
 };
 use crate::joins::hash_join::sort_merge_fallback::{
-    BuildSideOutcome, SortMergeFallbackContext, is_resources_exhausted, sort_build_side,
+    BuildSideOutcome, SortMergeFallbackContext, is_resources_exhausted,
+    reserve_as_unspillable, sort_build_side,
 };
 use crate::joins::hash_join::stream::{
     BuildSide, BuildSideInitialState, HashJoinStream, HashJoinStreamState,
@@ -70,7 +71,7 @@ use arrow::row::{RowConverter, SortField};
 use arrow::util::bit_util;
 use arrow_schema::{DataType, Schema};
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::float_semantics::normalize_floats;
+use datafusion_common::float_semantics::{has_float_leaf, normalize_floats};
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::utils::memory::{
@@ -81,7 +82,7 @@ use datafusion_common::{
     plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_expr::Accumulator;
 use datafusion_functions_aggregate_common::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion_physical_expr::equivalence::{
@@ -982,9 +983,6 @@ impl HashJoinExec {
             || self.mode != PartitionMode::Partitioned
             // The sort-merge join streams do not implement `NOT IN` semantics.
             || self.null_aware
-            // The sort-merge output is ordered by the join keys, not by the
-            // probe side; a promised probe-side ordering must be honored.
-            || self.cache.output_ordering().is_some()
         {
             return Ok(None);
         }
@@ -992,9 +990,15 @@ impl HashJoinExec {
         // Both sides are sorted with the row format, which does not support
         // every type a hash join can hash.
         let left_schema = self.left.schema();
-        for (left_key, _) in &self.on {
+        for (index, (left_key, _)) in self.on.iter().enumerate() {
             let data_type = left_key.data_type(&left_schema)?;
-            if !RowConverter::supports_fields(&[SortField::new(data_type)]) {
+            // `-0.0` and `+0.0` are the same key and sort one after the other, so
+            // rows of one such key would be out of order by whatever comes next.
+            let splits_equal_keys = has_float_leaf(&data_type)
+                && (index + 1 < self.on.len() || data_type.is_nested());
+            if splits_equal_keys
+                || !RowConverter::supports_fields(&[SortField::new(data_type)])
+            {
                 return Ok(None);
             }
         }
@@ -1015,6 +1019,7 @@ impl HashJoinExec {
             null_equality: self.null_equality,
             join_schema: Arc::clone(&self.join_schema),
             output_schema: self.schema(),
+            output_ordering: self.cache.output_ordering().cloned(),
             projection: self.projection.as_deref().map(|p| p.to_vec()),
             fetch: self.fetch,
             compute_bounds,
@@ -1815,8 +1820,11 @@ impl ExecutionPlan for HashJoinExec {
             (None, PartitionMode::Partitioned) => {
                 let left_stream = self.left.execute(partition, Arc::clone(&context))?;
 
+                // A build that can fall back is memory that can spill, until
+                // its hash table is finished.
                 let reservation =
                     MemoryConsumer::new(format!("HashJoinInput[{partition}]"))
+                        .with_can_spill(sort_merge_fallback.is_some())
                         .register(context.memory_pool());
                 OnceFut::new(collect_left_input(
                     self.random_state.random_state().clone(),
@@ -3236,6 +3244,7 @@ async fn collect_left_input(
     )?;
 
     let mut max_batch_rows = 0;
+    let mut refused = None;
     while let Some(batch) = left_stream.try_next().await? {
         max_batch_rows = max_batch_rows.max(batch.num_rows());
         if let Some(accumulators) = &mut state.bounds_accumulators {
@@ -3244,35 +3253,42 @@ async fn collect_left_input(
             }
         }
         let batch_size = state.memory_counter.count_batch(&batch);
-        match state.reservation.try_grow(batch_size) {
-            Ok(()) => {}
+        if let Err(error) = state.reservation.try_grow(batch_size) {
             // Only the join's own exhausted reservation can be recovered from
             // by sorting; anything else (including errors of the input) is
             // reported as is.
-            Err(error) if is_resources_exhausted(&error) => {
-                let Some(fallback) = sort_merge_fallback else {
-                    return Err(error);
-                };
-                let BuildSideState {
-                    mut batches,
-                    reservation,
-                    ..
-                } = state;
-                batches.push(batch);
-                // Release what the collected batches reserved: the external
-                // sort accounts for what it keeps in memory itself.
-                drop(reservation);
-                let sorted =
-                    sort_build_side(fallback, schema, batches, left_stream).await?;
-                return Ok(BuildSideOutcome::SortMerge(sorted));
+            match &sort_merge_fallback {
+                Some(fallback) if is_resources_exhausted(&error) => {
+                    if !fallback.keep_small_build(&state.reservation, batch_size) {
+                        refused = Some(batch);
+                        break;
+                    }
+                }
+                _ => return Err(error),
             }
-            Err(error) => return Err(error),
         }
         state.metrics.build_mem_used.add(batch_size);
         state.metrics.build_input_batches.add(1);
         state.metrics.build_input_rows.add(batch.num_rows());
         state.num_rows += batch.num_rows();
         state.batches.push(batch);
+    }
+    if let (Some(refused), Some(fallback)) = (refused, &sort_merge_fallback) {
+        let BuildSideState {
+            batches,
+            reservation,
+            ..
+        } = state;
+        let sorted = sort_build_side(
+            fallback,
+            schema,
+            batches,
+            reservation,
+            Some(refused),
+            left_stream,
+        )
+        .await?;
+        return Ok(BuildSideOutcome::SortMerge(sorted));
     }
     drop(left_stream);
     if prepared && state.batches.is_empty() {
@@ -3287,7 +3303,7 @@ async fn collect_left_input(
 
     // Bind the reservation first so error paths release allocations before their charge.
     let BuildSideState {
-        reservation,
+        mut reservation,
         mut batches,
         num_rows,
         metrics,
@@ -3317,6 +3333,13 @@ async fn collect_left_input(
         _ => None,
     };
 
+    let pool = sort_merge_fallback.as_ref().map(|f| f.memory_pool());
+    if let Some(fallback) = &sort_merge_fallback
+        && fallback.is_small_build(reservation.size())
+    {
+        reserve_as_unspillable(&mut reservation, fallback.memory_pool());
+    }
+
     let in_memory = build_in_memory(
         &random_state,
         &schema,
@@ -3327,7 +3350,8 @@ async fn collect_left_input(
         copy_bytes,
         &on_left,
         &metrics,
-        reservation,
+        &mut reservation,
+        pool,
         bounds,
         with_visited_indices_bitmap,
         probe_threads_count,
@@ -3341,17 +3365,18 @@ async fn collect_left_input(
     match in_memory {
         Ok(data) => Ok(BuildSideOutcome::InMemory(Arc::new(data))),
         // The batches fit, but the hash table (or a bitmap) on top of them
-        // did not. The failed build released its reservation, and `batches`
-        // still holds every build row.
-        Err(error) if is_resources_exhausted(&error) => {
-            let Some(fallback) = sort_merge_fallback else {
-                return Err(error);
-            };
-            let rest = Box::pin(EmptyRecordBatchStream::new(Arc::clone(&schema)));
-            let sorted = sort_build_side(fallback, schema, batches, rest).await?;
-            Ok(BuildSideOutcome::SortMerge(sorted))
-        }
-        Err(error) => Err(error),
+        // did not. `batches` still holds every build row, and `reservation`
+        // their charge.
+        Err(error) => match &sort_merge_fallback {
+            Some(fallback) if is_resources_exhausted(&error) => {
+                let rest = Box::pin(EmptyRecordBatchStream::new(Arc::clone(&schema)));
+                let sorted =
+                    sort_build_side(fallback, schema, batches, reservation, None, rest)
+                        .await?;
+                Ok(BuildSideOutcome::SortMerge(sorted))
+            }
+            _ => Err(error),
+        },
     }
 }
 
@@ -3359,9 +3384,13 @@ async fn collect_left_input(
 /// the collected build `batches`, the second half of [`collect_left_input`].
 ///
 /// `reservation` already covers `batches`; the structures built here grow it
-/// further. On error the reservation is dropped, releasing everything, while
-/// `batches` keeps every build row (possibly concatenated into one batch) for
-/// the sort-merge fallback.
+/// further. On success it is moved into the result. On error the structures are
+/// gone, `batches` keeps every build row (possibly concatenated into one batch)
+/// for the sort-merge fallback, and `reservation` still covers at least those.
+///
+/// `pool` is set for a build that could still fall back, whose reservation
+/// counts as memory that can spill: the finished table, which can't, is moved to
+/// a reservation that says so.
 #[expect(clippy::too_many_arguments)]
 fn build_in_memory(
     random_state: &RandomState,
@@ -3373,7 +3402,8 @@ fn build_in_memory(
     copy_bytes: usize,
     on_left: &[PhysicalExprRef],
     metrics: &BuildProbeJoinMetrics,
-    mut reservation: MemoryReservation,
+    reservation: &mut MemoryReservation,
+    pool: Option<&Arc<dyn MemoryPool>>,
     mut bounds: Option<PartitionBounds>,
     with_visited_indices_bitmap: bool,
     probe_threads_count: usize,
@@ -3403,7 +3433,7 @@ fn build_in_memory(
         let batch = if prepared {
             concat_batches(schema, batches.iter())?
         } else {
-            concat_build_batches(schema, batches, input_bytes, &mut reservation, metrics)?
+            concat_build_batches(schema, batches, input_bytes, reservation, metrics)?
         };
         let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
         let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val)?;
@@ -3456,7 +3486,7 @@ fn build_in_memory(
         let batch = if prepared {
             concat_batches(schema, batches.iter())?
         } else {
-            concat_build_batches(schema, batches, input_bytes, &mut reservation, metrics)?
+            concat_build_batches(schema, batches, input_bytes, reservation, metrics)?
         };
 
         let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
@@ -3509,12 +3539,17 @@ fn build_in_memory(
                 &left_values,
                 &normalized_values,
                 random_state,
-                &mut reservation,
+                reservation,
                 metrics,
             )
         })
         .transpose()?;
 
+    // Everything the join needs is reserved, so it no longer falls back.
+    if let Some(pool) = pool {
+        reserve_as_unspillable(reservation, pool);
+        reserve_as_unspillable(&mut map_reservation, pool);
+    }
     let map = Arc::new(ReservedMap::new(join_hash_map, map_reservation));
 
     // For an ordinary build, nothing reads the strategy unless this join's own
@@ -3582,7 +3617,7 @@ fn build_in_memory(
         // buffers, including through multi-key StructArray children.
         let retained = RecordBatchMemoryCounter::new().count_batch(&batch);
         prepared::reconcile_prepared_copy_reservation(
-            &reservation,
+            reservation,
             input_bytes,
             copy_bytes,
             retained,
@@ -3596,7 +3631,7 @@ fn build_in_memory(
             values: normalized_values,
             bounds,
             membership,
-            reservation,
+            reservation: reservation.take(),
         }),
         not_in,
         visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
@@ -3691,8 +3726,8 @@ mod tests {
     use datafusion_common::stats::Precision;
     use datafusion_common::test_util::{batches_to_sort_string, batches_to_string};
     use datafusion_common::{
-        ScalarValue, assert_batches_eq, assert_batches_sorted_eq, assert_contains,
-        exec_err, internal_err,
+        DataFusionError, ScalarValue, assert_batches_eq, assert_batches_sorted_eq,
+        assert_contains, exec_err, internal_err, resources_err,
     };
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -3711,6 +3746,7 @@ mod tests {
     use insta::{allow_duplicates, assert_snapshot};
     use rstest::*;
     use rstest_reuse::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn hash_map_admits_row_indices_before_allocation() -> Result<()> {
@@ -12072,25 +12108,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sort_merge_fallback_preserves_promised_ordering() -> Result<()> {
-        let (left, right) = fallback_inputs()?;
-        let right = Arc::new(crate::sorts::sort::SortExec::new(
-            [PhysicalSortExpr::new_default(Arc::new(Column::new(
-                "id", 0,
-            )))]
-            .into(),
-            right,
-        ));
-        let join = fallback_join(left, right, JoinType::Inner)?;
-        assert!(join.properties().output_ordering().is_some());
-        let error = common::collect(join.execute(0, fallback_context(Some(4096)))?)
-            .await
-            .unwrap_err();
-        assert_contains!(error.to_string(), "Resources exhausted");
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn memory_limited_join_keeps_streaming_inputs() -> Result<()> {
         let (left, right) = fallback_inputs()?;
         let batches = common::collect(right.execute(0, fallback_context(None))?).await?;
@@ -12429,17 +12446,36 @@ mod tests {
         Ok(())
     }
 
-    /// The fallback is declined whenever the join promises its probe side's
-    /// ordering, because a merge emits join-key order instead. The promise is
-    /// what matters, not the input: `maintains_input_order` makes it only for
-    /// the join types that emit every row while scanning the probe side, and
-    /// only an ordered probe input turns it into an advertised output ordering.
-    #[tokio::test]
-    async fn sort_merge_fallback_honors_a_promised_probe_ordering() -> Result<()> {
-        let (left, _) = sort_merge_fallback_inputs(32);
-        let (_, right) = sort_merge_fallback_batches(32);
+    /// Two sides of `batches` batches each with every key once, so that the join's
+    /// output stays small. Keys come in no order, and each side has some that the
+    /// other lacks; `skewed` gives nearly all left rows one key instead. The right
+    /// side declares the order of its ids, `a2`.
+    fn unique_key_inputs(
+        batches: i32,
+        skewed: bool,
+    ) -> Result<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
+        let rows = batches * 16;
+        let side = |factor: i32, offset: i32, skewed: bool, names: [&str; 3]| {
+            (0..batches)
+                .map(|batch| {
+                    let ids: Vec<i32> = (batch * 16..(batch + 1) * 16).collect();
+                    let keys: Vec<i32> = ids
+                        .iter()
+                        .map(|id| match skewed && id % 16 != 0 {
+                            true => 100,
+                            false => (id * factor) % rows + offset,
+                        })
+                        .collect();
+                    build_table_i32((names[0], &ids), (names[1], &keys), (names[2], &ids))
+                })
+                .collect::<Vec<RecordBatch>>()
+        };
+        let left = side(7, 0, skewed, ["a1", "b1", "c1"]);
+        let right = side(3, 64, false, ["a2", "b2", "c2"]);
+        let left_schema = left[0].schema();
+        let left = TestMemoryExec::try_new_exec(&[left], left_schema, None)?;
+
         let schema = right[0].schema();
-        // `a2` is the probe side's id column, ascending across batches
         let ordering = datafusion_physical_expr_common::sort_expr::LexOrdering::new([
             PhysicalSortExpr::new_default(Arc::new(Column::new_with_schema(
                 "a2", &schema,
@@ -12448,56 +12484,267 @@ mod tests {
         .unwrap();
         let right = TestMemoryExec::try_new(&[right], schema, None)?
             .try_with_sort_information(vec![ordering])?;
-        let right: Arc<dyn ExecutionPlan> =
-            Arc::new(TestMemoryExec::update_cache(&Arc::new(right)));
+        let right = Arc::new(TestMemoryExec::update_cache(&Arc::new(right)));
+        Ok((left, right))
+    }
+
+    fn unique_key_join(
+        left: &Arc<dyn ExecutionPlan>,
+        right: &Arc<dyn ExecutionPlan>,
+        join_type: JoinType,
+    ) -> Result<HashJoinExec> {
         let on: JoinOn = vec![(
             Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
             Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
         )];
-        let join = |join_type: JoinType| {
-            HashJoinExec::try_new(
-                Arc::clone(&left),
-                Arc::clone(&right),
-                on.clone(),
-                None,
-                &join_type,
-                None,
-                PartitionMode::Partitioned,
-                NullEquality::NullEqualsNothing,
-                false,
+        HashJoinExecBuilder::new(Arc::clone(left), Arc::clone(right), on, join_type)
+            .with_partition_mode(PartitionMode::Partitioned)
+            .build()
+    }
+
+    fn fallbacks(join: &HashJoinExec) -> usize {
+        join.metrics()
+            .unwrap()
+            .sum_by_name(SORT_MERGE_FALLBACK_COUNT_METRIC_NAME)
+            .map_or(0, |v| v.as_usize())
+    }
+
+    /// A merge emits join-key order, so a join that promises its probe side's
+    /// order must restore it when it falls back.
+    #[tokio::test]
+    async fn sort_merge_fallback_honors_a_promised_probe_ordering() -> Result<()> {
+        let (left, right) = unique_key_inputs(320, false)?;
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Right,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+            JoinType::RightMark,
+        ] {
+            let in_memory = unique_key_join(&left, &right, join_type)?;
+            assert!(in_memory.properties().output_ordering().is_some());
+            let expected = common::collect(
+                in_memory.execute(0, sort_merge_fallback_task_ctx(None))?,
             )
+            .await?;
+            assert!(expected.iter().any(|batch| batch.num_rows() > 0));
+
+            let fallback = unique_key_join(&left, &right, join_type)?;
+            let (task_ctx, _) = spill_line_context(32 * 1024, 0)?;
+            let actual = common::collect(fallback.execute(0, task_ctx)?).await?;
+            assert_eq!(fallbacks(&fallback), 1, "{join_type}");
+            assert_eq!(
+                batches_to_string(&actual),
+                batches_to_string(&expected),
+                "{join_type}"
+            );
+        }
+        Ok(())
+    }
+
+    /// One partition falls back and the other keeps its hash table. Each waits
+    /// for the other's report to the dynamic filter: both must finish, with every
+    /// row once, and the filter must keep every probe row that has a match.
+    #[tokio::test]
+    async fn sort_merge_fallback_beside_a_partition_that_fits() -> Result<()> {
+        let (left, right) = unique_key_inputs(320, true)?;
+        let mut build_keys = std::collections::HashSet::new();
+        let left_batches =
+            common::collect(left.execute(0, Arc::new(TaskContext::default()))?).await?;
+        for batch in &left_batches {
+            build_keys
+                .extend(batch.column(1).as_primitive::<Int32Type>().values().iter());
+        }
+        let right_batches =
+            common::collect(right.execute(0, Arc::new(TaskContext::default()))?).await?;
+
+        let hashed = |input: &Arc<dyn ExecutionPlan>, key: &str| {
+            let key = Arc::new(Column::new_with_schema(key, &input.schema())?)
+                as PhysicalExprRef;
+            RepartitionExec::try_new(Arc::clone(input), Partitioning::Hash(vec![key], 2))
+                .map(|exec| Arc::new(exec) as Arc<dyn ExecutionPlan>)
         };
-        // A join that declined up front never registers the counter at all.
-        let fallbacks = |join: &HashJoinExec| {
-            join.metrics()
-                .unwrap()
-                .sum_by_name(SORT_MERGE_FALLBACK_COUNT_METRIC_NAME)
-                .map_or(0, |v| v.as_usize())
-        };
+        for join_type in ALL_JOIN_TYPES {
+            let run = async |line: usize| {
+                let join = unique_key_join(
+                    &hashed(&left, "b1")?,
+                    &hashed(&right, "b2")?,
+                    join_type,
+                )?;
+                let filter = HashJoinExec::create_dynamic_filter(&join.on);
+                let join = join.set_dynamic_filter(Arc::clone(&filter))?;
+                let (task_ctx, _) = spill_line_context(line, 0)?;
+                let partitions = futures::future::try_join_all((0..2).map(|partition| {
+                    let stream = join.execute(partition, Arc::clone(&task_ctx));
+                    async move { common::collect(stream?).await }
+                }))
+                .await?;
+                Ok::<_, DataFusionError>((partitions.concat(), join, filter))
+            };
+            let (expected, ..) = run(usize::MAX).await?;
+            let (actual, join, filter) = run(32 * 1024).await?;
+            assert!(fallbacks(&join) > 0, "{join_type}");
+            assert_eq!(sorted_rows(&actual), sorted_rows(&expected), "{join_type}");
 
-        let memory_limited = || sort_merge_fallback_task_ctx(Some(4 * 1024));
+            let filter = filter.current()?;
+            for batch in &right_batches {
+                let kept = filter.evaluate(batch)?.into_array(batch.num_rows())?;
+                let keys = batch.column(1).as_primitive::<Int32Type>();
+                for (row, key) in keys.values().iter().enumerate() {
+                    assert!(
+                        kept.as_boolean().value(row) || !build_keys.contains(key),
+                        "{join_type}: {filter} drops key {key}, which has a match"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
-        // An inner join promises the probe order, so under a memory limit that
-        // would otherwise switch it, it fails as a hash join instead.
-        let inner = join(JoinType::Inner)?;
-        assert!(inner.properties().output_ordering().is_some());
-        let err = common::collect(inner.execute(0, memory_limited())?)
-            .await
-            .unwrap_err();
-        assert_contains!(err.to_string(), "Resources exhausted");
-        assert_eq!(
-            fallbacks(&inner),
-            0,
-            "a promised ordering must stop the fallback"
-        );
+    /// Refuses consumers that can spill past `line`, and no others, as a pool does
+    /// that keeps a part for consumers that cannot spill.
+    #[derive(Debug, Default)]
+    struct SpillLinePool {
+        line: usize,
+        inner: UnboundedMemoryPool,
+        spillable: AtomicUsize,
+    }
 
-        // A left join never promises it, so the same ordered input does not
-        // stop the fallback.
-        let left_join = join(JoinType::Left)?;
-        assert!(left_join.properties().output_ordering().is_none());
-        common::collect(left_join.execute(0, memory_limited())?).await?;
-        assert_eq!(fallbacks(&left_join), 1);
+    /// A task context on a [`SpillLinePool`], with that pool.
+    fn spill_line_context(
+        line: usize,
+        sort_spill_reservation_bytes: usize,
+    ) -> Result<(Arc<TaskContext>, Arc<SpillLinePool>)> {
+        let pool = Arc::new(SpillLinePool {
+            line,
+            ..Default::default()
+        });
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as Arc<dyn MemoryPool>)
+            .build_arc()?;
+        let session_config = SessionConfig::default()
+            .with_batch_size(16)
+            .with_sort_spill_reservation_bytes(sort_spill_reservation_bytes);
+        let context = TaskContext::default()
+            .with_session_config(session_config)
+            .with_runtime(runtime);
+        Ok((Arc::new(context), pool))
+    }
 
+    impl fmt::Display for SpillLinePool {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "SpillLinePool")
+        }
+    }
+
+    impl MemoryPool for SpillLinePool {
+        fn name(&self) -> &str {
+            "SpillLinePool"
+        }
+
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            if reservation.consumer().can_spill() {
+                self.spillable.fetch_add(additional, Ordering::Relaxed);
+            }
+            self.inner.grow(reservation, additional)
+        }
+
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            if reservation.consumer().can_spill() {
+                self.spillable.fetch_sub(shrink, Ordering::Relaxed);
+            }
+            self.inner.shrink(reservation, shrink)
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
+            let held = self.inner.reserved() + additional;
+            if reservation.consumer().can_spill() && held > self.line {
+                return resources_err!("no memory for consumers that can spill");
+            }
+            self.grow(reservation, additional);
+            Ok(())
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+    }
+
+    /// Where consumers that can spill are refused, a build smaller than the
+    /// workspace of the two sorts is kept in memory rather than sorting its probe
+    /// side, and its finished hash table is no longer memory that can spill. A
+    /// larger one falls back.
+    #[rstest]
+    #[case::small_build(10 * 1024 * 1024, 0)]
+    #[case::large_build(0, 1)]
+    #[tokio::test]
+    async fn sort_merge_fallback_when_spillers_are_refused(
+        #[case] sort_spill_reservation_bytes: usize,
+        #[case] expected_fallbacks: usize,
+    ) -> Result<()> {
+        let (left, right) = unique_key_inputs(32, false)?;
+        let in_memory = unique_key_join(&left, &right, JoinType::Left)?;
+        let expected =
+            common::collect(in_memory.execute(0, sort_merge_fallback_task_ctx(None))?)
+                .await?;
+
+        let (task_ctx, pool) = spill_line_context(0, sort_spill_reservation_bytes)?;
+        let join = unique_key_join(&left, &right, JoinType::Left)?;
+        let mut stream = join.execute(0, task_ctx)?;
+        let mut actual = vec![];
+        while let Some(batch) = stream.next().await {
+            actual.push(batch?);
+            if expected_fallbacks == 0 {
+                let spillable = pool.spillable.load(Ordering::Relaxed);
+                assert_eq!(spillable, 0, "a finished hash table cannot spill");
+            }
+        }
+        assert_eq!(fallbacks(&join), expected_fallbacks);
+        assert_eq!(sorted_rows(&actual), sorted_rows(&expected));
+        Ok(())
+    }
+
+    /// `-0.0` and `+0.0` are one key but sort one after the other. With another
+    /// key behind them a merge would miss matches, so such a join must not fall
+    /// back.
+    #[tokio::test]
+    async fn sort_merge_fallback_declines_float_keys_before_another() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f", DataType::Float64, false),
+            Field::new("k", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Float64Array::from(vec![-0.0, 0.0])),
+                Arc::new(Int32Array::from(vec![5, 1])),
+            ],
+        )?;
+        let input = TestMemoryExec::try_new_exec(&[vec![batch]], schema, None)?;
+        let float = Arc::new(Column::new("f", 0)) as PhysicalExprRef;
+        let int = Arc::new(Column::new("k", 1)) as PhysicalExprRef;
+        for (on, can_fall_back) in [
+            (vec![&float], true),
+            (vec![&int, &float], true),
+            (vec![&float, &int], false),
+        ] {
+            let on: JoinOn = on
+                .into_iter()
+                .map(|key| (Arc::clone(key), Arc::clone(key)))
+                .collect();
+            let input = Arc::clone(&input) as Arc<dyn ExecutionPlan>;
+            let join =
+                HashJoinExecBuilder::new(Arc::clone(&input), input, on, JoinType::Inner)
+                    .with_partition_mode(PartitionMode::Partitioned)
+                    .build()?;
+            let context =
+                join.sort_merge_fallback_context(0, &fallback_context(None), false)?;
+            assert_eq!(context.is_some(), can_fall_back, "{:?}", join.on());
+        }
         Ok(())
     }
 }

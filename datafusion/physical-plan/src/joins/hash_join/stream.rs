@@ -809,7 +809,7 @@ impl HashJoinStream {
                         "build side fell back to a sort-merge join, but the stream cannot"
                     ));
                 };
-                let build = sorted_build.take_stream()?;
+                let build = sorted_build.take_sorter()?;
                 // The sort-merge join consumes the probe side from here on.
                 let right_schema = self.right.schema();
                 let probe = std::mem::replace(
@@ -860,8 +860,12 @@ impl HashJoinStream {
         }
 
         // No hash table exists to push down; the bounds still narrow the
-        // probe-side scan.
-        self.schedule_build_report(PushdownStrategy::Unknown, bounds, keys_have_null)
+        // probe-side scan. A build side with rows always has them.
+        let pushdown = match bounds {
+            Some(_) => PushdownStrategy::Unknown,
+            None => PushdownStrategy::Empty,
+        };
+        self.schedule_build_report(pushdown, bounds, keys_have_null)
     }
 
     /// Fetches next batch from probe-side

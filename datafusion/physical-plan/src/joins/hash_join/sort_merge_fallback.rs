@@ -19,37 +19,36 @@
 //! partition can sort and merge its own inputs independently of its siblings
 //! and every join type stays correct.
 //!
-//! # Limitations
+//! # Memory
 //!
-//! The fallback replaces a build side that must fit entirely in memory with a
-//! much smaller requirement, but not with none. Each sort pre-reserves
-//! `sort_spill_reservation_bytes` so that its merge phase can always run, and a
-//! falling-back partition runs two sorts, so one join can hold several such
-//! reservations at once on top of the sorts' working set. A budget that does not
-//! cover that floor still fails, and it fails inside the sort rather than in the
-//! hash join. With the 10 MB default reservation and two partitions, the
-//! reservations alone come to tens of megabytes, so a budget below that cannot
-//! support the fallback however large the data is. Sizing the fallback's sorts
-//! from the budget actually available, instead of inheriting the global default,
-//! is left as follow-up work.
+//! Until its hash table is finished, a build that can fall back reserves memory
+//! as a consumer that can spill, so a pool that keeps a part for consumers that
+//! cannot refuses it early enough for the sorts to run. The finished table can
+//! no longer spill and moves to a reservation that says so. A build no larger
+//! than what the two sorts would set aside for their merges is not sorted while
+//! the pool has memory left: see
+//! [`SortMergeFallbackContext::keep_small_build`].
 //!
-//! Partitions also share one pool without coordinating, and a partition that
-//! falls back does not make a sibling that still fits release its hash table.
-//! That narrows the usable range further. Whether one or both partitions fall
-//! back is not by itself decisive: a single falling-back partition completes
-//! when the budget covers its sorts.
+//! A partition that falls back gives its build batches to the sort one by one and
+//! returns their memory as they leave, so the sort has room for the next run and
+//! other operators do not take memory that is still in use. It
+//! reports to the dynamic filter as soon as it has read its build input, before
+//! the final merge of that input and before it reads any probe row, so the
+//! partitions that did not fall back start probing without waiting for a sort.
+//! It holds no hash table, so it reports only the bounds of its join keys: probe
+//! rows routed to it are pruned by those bounds but never on membership grounds.
 //!
-//! A partition that falls back builds no hash table, so it reports only the
-//! bounds of its join keys to the dynamic filter: probe rows routed to it are
-//! pruned by those bounds but never on membership grounds.
+//! Each sort still pre-reserves `sort_spill_reservation_bytes` for its merge,
+//! and a falling-back partition runs two sorts. A budget that does not cover
+//! that floor fails, inside the sort rather than in the hash join.
 //!
-//! A join that promises its probe side's ordering never falls back, because a
-//! merge emits join-key order instead. That covers more than inputs with a
-//! declared ordering: the planner pushes an `ORDER BY` on probe-side columns
-//! below an inner or right join precisely because the join keeps that order,
-//! so such queries stay on the in-memory path and still fail under memory
-//! pressure. Re-sorting the merge output to honor the promise is follow-up
-//! work.
+//! # Output order
+//!
+//! A merge emits join-key order. A join that promises its probe side's order
+//! therefore sorts the fallback's output on the promised order again. The
+//! planner no longer relies on that promise to move an `ORDER BY` below a
+//! partitioned join; what is left are probe sides that are ordered anyway, such
+//! as a window's output.
 //!
 //! [`HashJoinExec`]: super::HashJoinExec
 //! [`PartitionMode::Partitioned`]: crate::joins::PartitionMode::Partitioned
@@ -65,18 +64,21 @@ use crate::joins::utils::JoinFilter;
 use crate::limit::LimitStream;
 use crate::metrics::{BaselineMetrics, Count, ExecutionPlanMetricsSet, SpillMetrics};
 use crate::sorts::sort::ExternalSorter;
+use crate::spill::try_grow_to_make_progress;
 use crate::stream::RecordBatchStreamAdapter;
 
 use arrow::array::Array;
 use arrow::compute::SortOptions;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{DataFusionError, JoinType, NullEquality, Result, internal_err};
 use datafusion_execution::TaskContext;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
-use futures::{Stream, StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use parking_lot::Mutex;
 
 /// Everything the fallback needs from the join, captured once per partition
@@ -106,6 +108,8 @@ pub(super) struct SortMergeFallbackContext {
     pub(super) join_schema: SchemaRef,
     /// The join's output schema, after `projection`.
     pub(super) output_schema: SchemaRef,
+    /// The order the join promises for its output, if any.
+    pub(super) output_ordering: Option<LexOrdering>,
     pub(super) projection: Option<Vec<usize>>,
     pub(super) fetch: Option<usize>,
     /// Whether a dynamic filter is pushed down to the probe side, so that a
@@ -122,33 +126,78 @@ impl SortMergeFallbackContext {
         LexOrdering::new(exprs)
             .ok_or_else(|| DataFusionError::Internal("join without keys".to_string()))
     }
+
+    pub(super) fn memory_pool(&self) -> &Arc<dyn MemoryPool> {
+        self.context.memory_pool()
+    }
+
+    /// Whether a build of `bytes` needs no more memory than the fallback's two
+    /// sorts would set aside for their merges.
+    pub(super) fn is_small_build(&self, bytes: usize) -> bool {
+        let options = &self.context.session_config().options().execution;
+        bytes <= options.sort_spill_reservation_bytes.saturating_mul(2)
+    }
+
+    /// Reserves `additional` bytes, refused to a build as a consumer that can
+    /// spill, when the build stays small and the pool has memory left. Other
+    /// operators of the query can hold all the memory open to consumers that
+    /// can spill; sorting both sides of the join, however large its probe side,
+    /// would then not save any.
+    pub(super) fn keep_small_build(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> bool {
+        self.is_small_build(reservation.size().saturating_add(additional))
+            && try_grow_to_make_progress(self.memory_pool(), reservation, additional)
+                .is_ok()
+    }
+}
+
+/// Moves what `reservation` holds to a consumer that cannot spill, a step at a
+/// time so that the bytes are not counted twice.
+pub(super) fn reserve_as_unspillable(
+    reservation: &mut MemoryReservation,
+    pool: &Arc<dyn MemoryPool>,
+) {
+    const STEP: usize = 1024 * 1024;
+    if !reservation.consumer().can_spill() {
+        return;
+    }
+    let fixed = MemoryConsumer::new(reservation.consumer().name()).register(pool);
+    while reservation.size() > 0 {
+        let step = reservation.size().min(STEP);
+        fixed.grow(step);
+        reservation.shrink(step);
+    }
+    *reservation = fixed;
 }
 
 /// Result of collecting the build side of one partition.
 pub(super) enum BuildSideOutcome {
     /// The build side fits in memory and is ready to be probed.
     InMemory(Arc<JoinLeftData>),
-    /// The build side did not fit in memory and was sorted instead; the
+    /// The build side did not fit in memory and is being sorted instead; the
     /// partition finishes as a sort-merge join.
     SortMerge(SortedBuildSide),
 }
 
-/// The sorted build side of a partition that fell back to a sort-merge join.
+/// The build side of a partition that fell back to a sort-merge join.
 pub(super) struct SortedBuildSide {
-    /// The build side, sorted on the join keys. Taken by the single stream
-    /// of the partition.
-    stream: Mutex<Option<SendableRecordBatchStream>>,
+    /// Holds every build row; the runs it has sorted are not merged yet. Taken
+    /// by the single stream of the partition.
+    sorter: Mutex<Option<ExternalSorter>>,
     /// Min/max of the join keys, reported to the dynamic filter when one is
-    /// pushed down.
+    /// pushed down. `None` without a dynamic filter or without build rows.
     pub(super) bounds: Option<PartitionBounds>,
     /// Whether any build-side join key is NULL.
     pub(super) keys_have_null: bool,
 }
 
 impl SortedBuildSide {
-    pub(super) fn take_stream(&self) -> Result<SendableRecordBatchStream> {
-        match self.stream.lock().take() {
-            Some(stream) => Ok(stream),
+    pub(super) fn take_sorter(&self) -> Result<ExternalSorter> {
+        match self.sorter.lock().take() {
+            Some(sorter) => Ok(sorter),
             None => internal_err!("sorted build side was already consumed"),
         }
     }
@@ -159,20 +208,19 @@ pub(super) fn is_resources_exhausted(error: &DataFusionError) -> bool {
     matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
 }
 
-/// Sorts `input` on `ordering` with an external sort.
-async fn sort_batches(
+/// An external sort of `schema` on `ordering`.
+fn new_sorter(
     ctx: &SortMergeFallbackContext,
     schema: SchemaRef,
     ordering: LexOrdering,
-    input: impl Stream<Item = Result<RecordBatch>> + Unpin,
-) -> Result<SendableRecordBatchStream> {
+) -> Result<ExternalSorter> {
     let session_config = ctx.context.session_config();
     let execution_options = &session_config.options().execution;
     // The sorter's own metrics set: its baseline metrics would otherwise count
-    // the sorted rows as output rows of the join. Its spills are copied to the
-    // join's spill metrics below.
+    // the sorted rows as output rows of the join. `finish_sort` copies its
+    // spills to the join's spill metrics.
     let sorter_metrics = ExecutionPlanMetricsSet::new();
-    let mut sorter = ExternalSorter::new(
+    ExternalSorter::new(
         ctx.partition,
         schema,
         ordering,
@@ -182,12 +230,14 @@ async fn sort_batches(
         session_config.spill_compression(),
         &sorter_metrics,
         ctx.context.runtime_env(),
-    )?;
+    )
+}
 
-    if let Err(error) = insert_all(&mut sorter, input).await {
-        sorter.abort_in_progress_spill().await;
-        return Err(error);
-    }
+/// The sorted output of every row `sorter` holds.
+async fn finish_sort(
+    ctx: &SortMergeFallbackContext,
+    mut sorter: ExternalSorter,
+) -> Result<SendableRecordBatchStream> {
     let sorted = sorter.sort().await?;
 
     let spills = sorter.spill_metrics();
@@ -204,10 +254,25 @@ async fn sort_batches(
     Ok(sorted)
 }
 
+/// Sorts `input` on `ordering` with an external sort.
+async fn sort_batches(
+    ctx: &SortMergeFallbackContext,
+    ordering: LexOrdering,
+    mut input: SendableRecordBatchStream,
+) -> Result<SendableRecordBatchStream> {
+    let mut sorter = new_sorter(ctx, input.schema(), ordering)?;
+    if let Err(error) = insert_all(&mut sorter, &mut input).await {
+        sorter.abort_in_progress_spill().await;
+        return Err(error);
+    }
+    drop(input);
+    finish_sort(ctx, sorter).await
+}
+
 /// Feeds every batch of `input` to `sorter`.
 async fn insert_all(
     sorter: &mut ExternalSorter,
-    mut input: impl Stream<Item = Result<RecordBatch>> + Unpin,
+    input: &mut SendableRecordBatchStream,
 ) -> Result<()> {
     while let Some(batch) = input.next().await {
         sorter.insert_batch(batch?).await?;
@@ -215,84 +280,155 @@ async fn insert_all(
     Ok(())
 }
 
-/// Sorts the build side of a partition after its in-memory build ran out of
-/// memory.
+/// What the dynamic filter needs to know of the join keys of a sorted build side.
+struct BuildKeys<'a> {
+    on_left: &'a [PhysicalExprRef],
+    accumulators: Option<Vec<CollectLeftAccumulator>>,
+    have_null: bool,
+    num_rows: usize,
+}
+
+impl<'a> BuildKeys<'a> {
+    fn try_new(ctx: &'a SortMergeFallbackContext, schema: &SchemaRef) -> Result<Self> {
+        let accumulators = ctx
+            .compute_bounds
+            .then(|| {
+                ctx.on_left
+                    .iter()
+                    .map(|expr| CollectLeftAccumulator::try_new(Arc::clone(expr), schema))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(Self {
+            on_left: &ctx.on_left,
+            accumulators,
+            have_null: false,
+            num_rows: 0,
+        })
+    }
+
+    fn update(&mut self, batch: &RecordBatch) -> Result<()> {
+        let Some(accumulators) = &mut self.accumulators else {
+            return Ok(());
+        };
+        self.num_rows += batch.num_rows();
+        for accumulator in accumulators {
+            accumulator.update_batch(batch)?;
+        }
+        if !self.have_null {
+            self.have_null = evaluate_expressions_to_arrays(self.on_left, batch)?
+                .iter()
+                .any(|array| array.logical_null_count() > 0);
+        }
+        Ok(())
+    }
+
+    fn into_bounds(self) -> Result<Option<PartitionBounds>> {
+        match self.accumulators {
+            Some(accumulators) if self.num_rows > 0 => Ok(Some(PartitionBounds::new(
+                accumulators
+                    .into_iter()
+                    .map(CollectLeftAccumulator::evaluate)
+                    .collect::<Result<Vec<_>>>()?,
+            ))),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Reads the build side of a partition into an external sort, after its
+/// in-memory build ran out of memory.
 ///
-/// `batches` are the build batches collected so far and `rest` the not yet
+/// `batches` are the build batches collected so far, which `reservation`
+/// covers, `refused` the one the pool had no memory for, and `rest` the not yet
 /// consumed remainder of the build input (empty when the input was fully
-/// consumed and the hash table itself did not fit). The caller has already
-/// released the reservation held for `batches`; the external sort reserves
-/// what it keeps in memory itself.
+/// consumed and the hash table itself did not fit).
 ///
 /// When a dynamic filter is pushed down, the join key bounds it needs are
 /// computed over every batch on its way into the sort.
 pub(super) async fn sort_build_side(
-    ctx: SortMergeFallbackContext,
+    ctx: &SortMergeFallbackContext,
     schema: SchemaRef,
     batches: Vec<RecordBatch>,
+    reservation: MemoryReservation,
+    refused: Option<RecordBatch>,
     rest: SendableRecordBatchStream,
 ) -> Result<SortedBuildSide> {
     ctx.fallback_count.add(1);
 
-    let ordering = ctx.sort_ordering(&ctx.on_left)?;
-    let mut accumulators = ctx
-        .compute_bounds
-        .then(|| {
-            ctx.on_left
-                .iter()
-                .map(|expr| CollectLeftAccumulator::try_new(Arc::clone(expr), &schema))
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?;
-    let mut keys_have_null = false;
-    let mut num_rows = 0;
-
-    let input = stream::iter(batches.into_iter().map(Ok)).chain(rest).map(
-        |batch| -> Result<RecordBatch> {
-            let batch = batch?;
-            num_rows += batch.num_rows();
-            if let Some(accumulators) = accumulators.as_mut() {
-                for accumulator in accumulators {
-                    accumulator.update_batch(&batch)?;
-                }
-            }
-            if !keys_have_null {
-                keys_have_null = evaluate_expressions_to_arrays(&ctx.on_left, &batch)?
-                    .iter()
-                    .any(|array| array.logical_null_count() > 0);
-            }
-            Ok(batch)
-        },
-    );
-    let stream = sort_batches(&ctx, schema, ordering, input)
-        .await
-        .map_err(|e| {
-            e.context("HashJoinExec sort-merge fallback: sorting the build side")
-        })?;
-
-    let bounds = match accumulators {
-        Some(accumulators) if num_rows > 0 => Some(PartitionBounds::new(
-            accumulators
-                .into_iter()
-                .map(CollectLeftAccumulator::evaluate)
-                .collect::<Result<Vec<_>>>()?,
-        )),
-        _ => None,
-    };
+    let mut keys = BuildKeys::try_new(ctx, &schema)?;
+    let mut sorter = new_sorter(ctx, schema, ctx.sort_ordering(&ctx.on_left)?)?;
+    let options = &ctx.context.session_config().options().execution;
+    let inserted = insert_build_side(
+        &mut sorter,
+        &mut keys,
+        options.sort_spill_reservation_bytes,
+        batches,
+        reservation,
+        refused,
+        rest,
+    )
+    .await;
+    if let Err(error) = inserted {
+        sorter.abort_in_progress_spill().await;
+        return Err(
+            error.context("HashJoinExec sort-merge fallback: sorting the build side")
+        );
+    }
 
     Ok(SortedBuildSide {
-        stream: Mutex::new(Some(stream)),
-        bounds,
-        keys_have_null,
+        sorter: Mutex::new(Some(sorter)),
+        keys_have_null: keys.have_null,
+        bounds: keys.into_bounds()?,
     })
 }
 
-/// Joins the sorted build side with the probe side as a sort-merge join,
-/// returning the join's output stream (projected and limited like the hash
-/// join's own output would be). The probe side is sorted on first poll.
+async fn insert_build_side(
+    sorter: &mut ExternalSorter,
+    keys: &mut BuildKeys<'_>,
+    workspace: usize,
+    mut batches: Vec<RecordBatch>,
+    reservation: MemoryReservation,
+    refused: Option<RecordBatch>,
+    mut rest: SendableRecordBatchStream,
+) -> Result<()> {
+    // Batches can share buffers, each counted with the first batch that holds
+    // it, so they leave from the last to the first.
+    let mut counter = RecordBatchMemoryCounter::new();
+    let mut sizes: Vec<usize> = batches
+        .iter()
+        .map(|batch| counter.count_batch(batch))
+        .collect();
+    let mut held: usize = sizes.iter().sum();
+    // The sorter reserves its merge workspace, and for each batch its size and
+    // that of its sorted copy. The build can hold all the pool has, so it returns
+    // that much ahead of the batches.
+    let ahead = workspace + 2 * sizes.iter().max().copied().unwrap_or(0);
+    while let (Some(batch), Some(size)) = (batches.pop(), sizes.pop()) {
+        held -= size;
+        reservation.resize(held.saturating_sub(ahead));
+        keys.update(&batch)?;
+        sorter.insert_batch(batch).await?;
+    }
+    drop(reservation);
+    if let Some(batch) = refused {
+        keys.update(&batch)?;
+        sorter.insert_batch(batch).await?;
+    }
+    while let Some(batch) = rest.next().await {
+        let batch = batch?;
+        keys.update(&batch)?;
+        sorter.insert_batch(batch).await?;
+    }
+    Ok(())
+}
+
+/// Joins the build side with the probe side as a sort-merge join, returning the
+/// join's output stream (projected, ordered and limited like the hash join's own
+/// output would be). Both sides are sorted on first poll.
 pub(super) fn run_sort_merge_fallback(
     ctx: SortMergeFallbackContext,
-    build: SendableRecordBatchStream,
+    build: ExternalSorter,
     probe: SendableRecordBatchStream,
 ) -> SendableRecordBatchStream {
     let schema = Arc::clone(&ctx.output_schema);
@@ -302,65 +438,105 @@ pub(super) fn run_sort_merge_fallback(
 
 async fn sort_probe_and_join(
     ctx: SortMergeFallbackContext,
-    build: SendableRecordBatchStream,
+    build: ExternalSorter,
     probe: SendableRecordBatchStream,
 ) -> Result<SendableRecordBatchStream> {
+    // First the build side: its last run leaves memory before the probe side
+    // needs any.
+    let build = finish_sort(&ctx, build).await.map_err(|e| {
+        e.context("HashJoinExec sort-merge fallback: sorting the build side")
+    })?;
     let ordering = ctx.sort_ordering(&ctx.on_right)?;
-    let probe = sort_batches(&ctx, probe.schema(), ordering, probe)
-        .await
-        .map_err(|e| {
-            e.context("HashJoinExec sort-merge fallback: sorting the probe side")
-        })?;
+    let probe = sort_batches(&ctx, ordering, probe).await.map_err(|e| {
+        e.context("HashJoinExec sort-merge fallback: sorting the probe side")
+    })?;
 
-    let SortMergeFallbackContext {
-        context,
-        partition,
-        metrics,
-        on_left,
-        on_right,
-        sort_options,
-        join_type,
-        filter,
-        null_equality,
-        join_schema,
-        output_schema,
-        projection,
-        fetch,
-        ..
-    } = ctx;
-    let joined = sort_merge_join_stream(
-        SortMergeJoinInputs {
-            schema: join_schema,
-            sort_options,
-            null_equality,
-            left: build,
-            right: probe,
-            on_left,
-            on_right,
-            filter,
-            join_type,
-            partition,
-        },
-        &metrics,
-        &context,
-    )?;
-
-    let output: SendableRecordBatchStream = match projection {
-        Some(projection) => Box::pin(RecordBatchStreamAdapter::new(
-            output_schema,
-            joined.map(move |batch| Ok(batch?.project(&projection)?)),
-        )),
-        None => joined,
-    };
+    let mut output = merge_join(&ctx, build, probe)?;
+    if let Some(ordering) = &ctx.output_ordering {
+        output = sort_batches(&ctx, ordering.clone(), output)
+            .await
+            .map_err(|e| {
+                e.context("HashJoinExec sort-merge fallback: ordering the output")
+            })?;
+    }
 
     // The limit's own baseline metrics would count the output a second time.
-    Ok(match fetch {
+    Ok(match ctx.fetch {
         Some(_) => Box::pin(LimitStream::new(
             output,
             0,
-            fetch,
-            BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), partition),
+            ctx.fetch,
+            BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), ctx.partition),
         )),
         None => output,
+    })
+}
+
+/// Joins both sorted sides, returning the join's projected output.
+fn merge_join(
+    ctx: &SortMergeFallbackContext,
+    build: SendableRecordBatchStream,
+    probe: SendableRecordBatchStream,
+) -> Result<SendableRecordBatchStream> {
+    let build_columns = build.schema().fields().len();
+    let probe_columns = probe.schema().fields().len();
+    let inputs = SortMergeJoinInputs {
+        schema: Arc::clone(&ctx.join_schema),
+        sort_options: ctx.sort_options.clone(),
+        null_equality: ctx.null_equality,
+        left: build,
+        right: probe,
+        on_left: ctx.on_left.clone(),
+        on_right: ctx.on_right.clone(),
+        filter: ctx.filter.clone(),
+        join_type: ctx.join_type,
+        partition: ctx.partition,
+    };
+
+    let (inputs, projection) = if ctx.join_type == JoinType::Inner {
+        // An inner sort-merge join holds the right side's rows of a key. Those
+        // must be the build side's: it is the smaller side, and often unique,
+        // while any number of probe rows can share a key.
+        let fields = ctx.join_schema.fields();
+        let swapped = fields[build_columns..]
+            .iter()
+            .chain(&fields[..build_columns])
+            .map(Arc::clone)
+            .collect::<Vec<_>>();
+        let inputs = SortMergeJoinInputs {
+            schema: Arc::new(Schema::new_with_metadata(
+                swapped,
+                ctx.join_schema.metadata().clone(),
+            )),
+            left: inputs.right,
+            right: inputs.left,
+            on_left: inputs.on_right,
+            on_right: inputs.on_left,
+            filter: inputs.filter.as_ref().map(JoinFilter::swap),
+            ..inputs
+        };
+        let to_swapped = |i: usize| {
+            if i < build_columns {
+                probe_columns + i
+            } else {
+                i - build_columns
+            }
+        };
+        let projection: Vec<usize> = match &ctx.projection {
+            Some(projection) => projection.iter().map(|&i| to_swapped(i)).collect(),
+            None => (0..fields.len()).map(to_swapped).collect(),
+        };
+        (inputs, Some(projection))
+    } else {
+        (inputs, ctx.projection.clone())
+    };
+
+    let joined = sort_merge_join_stream(inputs, &ctx.metrics, &ctx.context)?;
+    Ok(match projection {
+        Some(projection) => Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&ctx.output_schema),
+            joined.map(move |batch| Ok(batch?.project(&projection)?)),
+        )),
+        None => joined,
     })
 }
