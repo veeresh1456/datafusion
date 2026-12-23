@@ -11,7 +11,6 @@
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
-use std::fmt::Debug;
 use std::iter::repeat_n;
 use std::mem::{size_of, take};
 use std::ops::Range;
@@ -241,7 +240,6 @@ pub(super) enum FilterState {
 /// A buffered batch that contains contiguous rows with same join key
 ///
 /// `BufferedBatch` can exist as either an in-memory `RecordBatch` or a `SpillFile`.
-#[derive(Debug)]
 pub(super) struct BufferedBatch {
     /// Represents in memory or spilled record batch
     pub batch: BufferedBatchState,
@@ -341,16 +339,6 @@ pub(super) enum BufferedBatchState {
     Spilled(Arc<dyn SpillFile>),
 }
 
-impl Debug for BufferedBatchState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InMemory(batch) => f.debug_tuple("InMemory").field(batch).finish(),
-            Self::Spilled(_) => {
-                write!(f, "Spilled(Custom_Backend)")
-            }
-        }
-    }
-}
 /// Sort-Merge join stream for Inner/Left/Right/Full joins.
 ///
 /// Named "materializing" because it builds explicit `(streamed, buffered)` row
@@ -2255,7 +2243,7 @@ fn fetch_right_columns_from_batch_by_idxs(
 }
 
 /// Buffered data contains all buffered batches with one unique join key
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct BufferedData {
     /// Buffered batches with the same key
     pub batches: VecDeque<BufferedBatch>,
