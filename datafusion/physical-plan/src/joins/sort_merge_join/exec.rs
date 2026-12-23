@@ -14,6 +14,11 @@ use super::materializing_stream::MaterializingSortMergeJoinStream;
 use super::metrics::SortMergeJoinMetrics;
 use crate::execution_plan::{EmissionType, boundedness_from_children};
 use crate::expressions::PhysicalSortExpr;
+use crate::filter_pushdown::{
+    ChildPushdownResult, FilterDescription, FilterPushdownPhase,
+    FilterPushdownPropagation,
+};
+use crate::joins::hash_join::describe_parent_filters;
 use crate::joins::utils::{
     JoinFilter, JoinOn, JoinOnRef, build_join_schema, check_join_is_valid,
     estimate_join_statistics, reorder_output_after_swap, swap_join_projection,
@@ -36,6 +41,7 @@ use crate::{
 
 use arrow::compute::SortOptions;
 use arrow::datatypes::SchemaRef;
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::project_schema;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
@@ -47,7 +53,9 @@ use datafusion_execution::memory_pool::MemoryConsumer;
 use datafusion_physical_expr::equivalence::{
     ProjectionMapping, join_equivalence_properties,
 };
-use datafusion_physical_expr_common::physical_expr::{PhysicalExprRef, fmt_sql};
+use datafusion_physical_expr_common::physical_expr::{
+    PhysicalExpr, PhysicalExprRef, fmt_sql,
+};
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
 use futures::StreamExt;
 
@@ -508,7 +516,7 @@ impl ExecutionPlan for SortMergeJoinExec {
 
     fn apply_expressions(
         &self,
-        f: &mut dyn FnMut(&Arc<dyn crate::PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         let join_keys = self.on.iter().flat_map(|(left, right)| [left, right]);
         let filter = self.filter.iter().map(|filter| filter.expression());
@@ -649,6 +657,39 @@ impl ExecutionPlan for SortMergeJoinExec {
             Some(projection) => stats.project(Some(projection)),
             None => stats,
         }))
+    }
+
+    /// Passes a parent's filters to the inputs as `HashJoinExec` does. The join makes
+    /// no filter of its own: it reads both inputs side by side, so neither is complete
+    /// before the other is read.
+    fn gather_filters_for_pushdown(
+        &self,
+        _phase: FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &ConfigOptions,
+    ) -> Result<FilterDescription> {
+        let (_, column_indices) =
+            build_join_schema(&self.left.schema(), &self.right.schema(), &self.join_type);
+        let (left_child, right_child) = describe_parent_filters(
+            &parent_filters,
+            self.join_type,
+            &self.on,
+            (&column_indices, self.projection.as_deref()),
+            &self.left,
+            &self.right,
+        )?;
+        Ok(FilterDescription::new()
+            .with_child(left_child)
+            .with_child(right_child))
+    }
+
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        Ok(FilterPushdownPropagation::if_any(child_pushdown_result))
     }
 
     /// Tries to push `projection` down through this join. If possible, returns a

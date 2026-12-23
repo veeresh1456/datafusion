@@ -1034,73 +1034,6 @@ impl HashJoinExec {
         Arc::new(DynamicFilterPhysicalExpr::new(right_keys, lit(true)))
     }
 
-    /// Join types whose output rows all carry a matching key on both sides.
-    ///
-    /// For these a parent filter over one side's join keys can be transferred
-    /// to the other side's input: an input row that fails the transferred
-    /// filter can only pair with rows that fail the original, so pruning it
-    /// changes nothing, and once the transferred filter is applied exactly on
-    /// one side every output row satisfies the original. Outer, anti and mark
-    /// joins also emit unmatched rows, whose key on the other side is absent,
-    /// so the transferred filter is not exact for them.
-    fn supports_key_transfer(join_type: JoinType) -> bool {
-        matches!(
-            join_type,
-            JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi
-        )
-    }
-
-    /// Maps each output column that is a plain `Column` join key on one side
-    /// to the key expression on the other side, as `(to_right, to_left)`.
-    ///
-    /// `column_indices` are the (projected) output columns of this join. A key
-    /// column that appears in several `on` pairs maps to the first of them.
-    fn key_transfer_maps(
-        &self,
-        column_indices: &[ColumnIndex],
-    ) -> (KeyTransferMap, KeyTransferMap) {
-        // A transferred filter compares the other side's key with literals
-        // typed for this side's key. The planner coerces both keys to one
-        // type, and `try_new` does not check it, so make the assumption
-        // explicit here.
-        debug_assert!(
-            self.on.iter().all(|(left_key, right_key)| {
-                left_key.data_type(&self.left.schema()).ok()
-                    == right_key.data_type(&self.right.schema()).ok()
-            }),
-            "join key data types differ: {:?}",
-            self.on
-        );
-        let mut to_right = HashMap::new();
-        let mut to_left = HashMap::new();
-        for (output_idx, ci) in column_indices.iter().enumerate() {
-            let (map, other_key) = match ci.side {
-                JoinSide::Left => (
-                    &mut to_right,
-                    self.on
-                        .iter()
-                        .find(|(left_key, _)| is_column_at(left_key, ci.index))
-                        .map(|(_, right_key)| right_key),
-                ),
-                JoinSide::Right => (
-                    &mut to_left,
-                    self.on
-                        .iter()
-                        .find(|(_, right_key)| is_column_at(right_key, ci.index))
-                        .map(|(left_key, _)| left_key),
-                ),
-                // Only mark joins produce mark columns, and
-                // `supports_key_transfer` excludes them; this arm is here for
-                // exhaustiveness.
-                JoinSide::None => continue,
-            };
-            if let Some(other_key) = other_key {
-                map.insert(output_idx, Arc::clone(other_key));
-            }
-        }
-        (to_right, to_left)
-    }
-
     fn allow_join_dynamic_filter_pushdown(&self, config: &ConfigOptions) -> bool {
         let (_, probe_preserved) = self.join_type.on_lr_is_preserved();
         if !probe_preserved || !config.optimizer.enable_join_dynamic_filter_pushdown {
@@ -2005,78 +1938,14 @@ impl ExecutionPlan for HashJoinExec {
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         config: &ConfigOptions,
     ) -> Result<FilterDescription> {
-        // This is the physical-plan equivalent of `push_down_all_join` in
-        // `datafusion/optimizer/src/push_down_filter.rs`. That function uses `lr_is_preserved`
-        // to decide which parent predicates can be pushed past a logical join to its children,
-        // then checks column references to route each predicate to the correct side.
-        //
-        // We apply the same two-level logic here:
-        // 1. `lr_is_preserved` gates whether a side is eligible at all.
-        // 2. For each filter, we check that all column references belong to the
-        //    target child (using `column_indices` to map output column positions
-        //    to join sides). Columns are mapped by position, never by name:
-        //    different join sides, or a nested join on one side, can produce
-        //    columns with the same name (e.g. nested mark joins both producing
-        //    "mark" columns, or several `id` columns).
-        let (left_preserved, right_preserved) = lr_is_preserved(self.join_type);
-
-        // Map each output position to its input position, accounting for the
-        // join's projection.
-        let column_indices: Vec<ColumnIndex> = match self.projection.as_ref() {
-            Some(projection) => projection
-                .iter()
-                .map(|i| self.column_indices[*i].clone())
-                .collect(),
-            None => self.column_indices.clone(),
-        };
-
-        let (mut left_mapping, mut right_mapping) = (HashMap::new(), HashMap::new());
-        for (output_idx, ci) in column_indices.iter().enumerate() {
-            match ci.side {
-                JoinSide::Left => {
-                    left_mapping.insert(output_idx, ci.index);
-                }
-                JoinSide::Right => {
-                    right_mapping.insert(output_idx, ci.index);
-                }
-                // Mark columns cannot be pushed to either side.
-                JoinSide::None => {}
-            }
-        }
-
-        // Transfer filters across the equi-join keys: a parent filter over one
-        // side's join-key columns holds for every matching row of the other
-        // side too, so it is also pushed there, rewritten over that side's key
-        // expressions. This is how a dynamic filter from a join above reaches
-        // the scans on both sides of this join, and how a semi join prunes its
-        // non-output side. Like the plain column routing, a transfer only
-        // targets a side that `lr_is_preserved` permits.
-        let (to_right, to_left) = if Self::supports_key_transfer(self.join_type) {
-            self.key_transfer_maps(&column_indices)
-        } else {
-            Default::default()
-        };
-        let describe_child = |preserved: bool,
-                              column_mapping: HashMap<usize, usize>,
-                              key_map: &KeyTransferMap,
-                              child: &Arc<dyn ExecutionPlan>|
-         -> Result<ChildFilterDescription> {
-            if !preserved {
-                return Ok(ChildFilterDescription::all_unsupported(&parent_filters));
-            }
-            let mut description = ChildFilterDescription::from_child_with_column_mapping(
-                &parent_filters,
-                column_mapping,
-                child,
-            )?;
-            transfer_key_filters(&parent_filters, key_map, &mut description)?;
-            Ok(description)
-        };
-
-        let left_child =
-            describe_child(left_preserved, left_mapping, &to_left, self.left())?;
-        let mut right_child =
-            describe_child(right_preserved, right_mapping, &to_right, self.right())?;
+        let (left_child, mut right_child) = describe_parent_filters(
+            &parent_filters,
+            self.join_type,
+            &self.on,
+            (&self.column_indices, self.projection.as_deref()),
+            self.left(),
+            self.right(),
+        )?;
 
         // Add dynamic filters in Post phase if enabled. Skip when this join
         // already carries a dynamic filter from a previous pass — the shared
@@ -2780,6 +2649,158 @@ mod proto_tests {
 /// on the other side of the join (in that side's input schema).
 type KeyTransferMap = HashMap<usize, PhysicalExprRef>;
 
+/// The filters a join's parent pushes down, as each input of the join takes them.
+///
+/// `output` is the join's column indices and the projection over them, if any.
+pub(in crate::joins) fn describe_parent_filters(
+    parent_filters: &[Arc<dyn PhysicalExpr>],
+    join_type: JoinType,
+    on: JoinOnRef,
+    output: (&[ColumnIndex], Option<&[usize]>),
+    left: &Arc<dyn ExecutionPlan>,
+    right: &Arc<dyn ExecutionPlan>,
+) -> Result<(ChildFilterDescription, ChildFilterDescription)> {
+    // This is the physical-plan equivalent of `push_down_all_join` in
+    // `datafusion/optimizer/src/push_down_filter.rs`. That function uses `lr_is_preserved`
+    // to decide which parent predicates can be pushed past a logical join to its children,
+    // then checks column references to route each predicate to the correct side.
+    //
+    // We apply the same two-level logic here:
+    // 1. `lr_is_preserved` gates whether a side is eligible at all.
+    // 2. For each filter, we check that all column references belong to the
+    //    target child (using `column_indices` to map output column positions
+    //    to join sides). Columns are mapped by position, never by name:
+    //    different join sides, or a nested join on one side, can produce
+    //    columns with the same name (e.g. nested mark joins both producing
+    //    "mark" columns, or several `id` columns).
+    let (left_preserved, right_preserved) = lr_is_preserved(join_type);
+
+    // Map each output position to its input position, accounting for the
+    // join's projection.
+    let (column_indices, projection) = output;
+    let column_indices: Vec<ColumnIndex> = match projection {
+        Some(projection) => projection
+            .iter()
+            .map(|i| column_indices[*i].clone())
+            .collect(),
+        None => column_indices.to_vec(),
+    };
+
+    let (mut left_mapping, mut right_mapping) = (HashMap::new(), HashMap::new());
+    for (output_idx, ci) in column_indices.iter().enumerate() {
+        match ci.side {
+            JoinSide::Left => {
+                left_mapping.insert(output_idx, ci.index);
+            }
+            JoinSide::Right => {
+                right_mapping.insert(output_idx, ci.index);
+            }
+            // Mark columns cannot be pushed to either side.
+            JoinSide::None => {}
+        }
+    }
+
+    // Transfer filters across the equi-join keys: a parent filter over one
+    // side's join-key columns holds for every matching row of the other
+    // side too, so it is also pushed there, rewritten over that side's key
+    // expressions. This is how a dynamic filter from a join above reaches
+    // the scans on both sides of this join, and how a semi join prunes its
+    // non-output side. Like the plain column routing, a transfer only
+    // targets a side that `lr_is_preserved` permits.
+    let (to_right, to_left) = if supports_key_transfer(join_type) {
+        key_transfer_maps(on, &column_indices, left, right)
+    } else {
+        Default::default()
+    };
+    let describe_child = |preserved: bool,
+                          column_mapping: HashMap<usize, usize>,
+                          key_map: &KeyTransferMap,
+                          child: &Arc<dyn ExecutionPlan>|
+     -> Result<ChildFilterDescription> {
+        if !preserved {
+            return Ok(ChildFilterDescription::all_unsupported(parent_filters));
+        }
+        let mut description = ChildFilterDescription::from_child_with_column_mapping(
+            parent_filters,
+            column_mapping,
+            child,
+        )?;
+        transfer_key_filters(parent_filters, key_map, &mut description)?;
+        Ok(description)
+    };
+
+    Ok((
+        describe_child(left_preserved, left_mapping, &to_left, left)?,
+        describe_child(right_preserved, right_mapping, &to_right, right)?,
+    ))
+}
+
+/// Join types whose output rows all carry a matching key on both sides.
+///
+/// For these a parent filter over one side's join keys can be transferred
+/// to the other side's input: an input row that fails the transferred
+/// filter can only pair with rows that fail the original, so pruning it
+/// changes nothing, and once the transferred filter is applied exactly on
+/// one side every output row satisfies the original. Outer, anti and mark
+/// joins also emit unmatched rows, whose key on the other side is absent,
+/// so the transferred filter is not exact for them.
+fn supports_key_transfer(join_type: JoinType) -> bool {
+    matches!(
+        join_type,
+        JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi
+    )
+}
+
+/// Maps each output column that is a plain `Column` join key on one side
+/// to the key expression on the other side, as `(to_right, to_left)`.
+///
+/// `column_indices` are the (projected) output columns of the join. A key
+/// column that appears in several `on` pairs maps to the first of them.
+fn key_transfer_maps(
+    on: JoinOnRef,
+    column_indices: &[ColumnIndex],
+    left: &Arc<dyn ExecutionPlan>,
+    right: &Arc<dyn ExecutionPlan>,
+) -> (KeyTransferMap, KeyTransferMap) {
+    // A transferred filter compares the other side's key with literals
+    // typed for this side's key. The planner coerces both keys to one
+    // type, and `try_new` does not check it, so make the assumption
+    // explicit here.
+    debug_assert!(
+        on.iter().all(|(left_key, right_key)| {
+            left_key.data_type(&left.schema()).ok()
+                == right_key.data_type(&right.schema()).ok()
+        }),
+        "join key data types differ: {on:?}"
+    );
+    let mut to_right = HashMap::new();
+    let mut to_left = HashMap::new();
+    for (output_idx, ci) in column_indices.iter().enumerate() {
+        let (map, other_key) = match ci.side {
+            JoinSide::Left => (
+                &mut to_right,
+                on.iter()
+                    .find(|(left_key, _)| is_column_at(left_key, ci.index))
+                    .map(|(_, right_key)| right_key),
+            ),
+            JoinSide::Right => (
+                &mut to_left,
+                on.iter()
+                    .find(|(_, right_key)| is_column_at(right_key, ci.index))
+                    .map(|(left_key, _)| left_key),
+            ),
+            // Only mark joins produce mark columns, and
+            // `supports_key_transfer` excludes them; this arm is here for
+            // exhaustiveness.
+            JoinSide::None => continue,
+        };
+        if let Some(other_key) = other_key {
+            map.insert(output_idx, Arc::clone(other_key));
+        }
+    }
+    (to_right, to_left)
+}
+
 fn is_column_at(expr: &PhysicalExprRef, index: usize) -> bool {
     expr.downcast_ref::<Column>()
         .is_some_and(|column| column.index() == index)
@@ -2858,7 +2879,7 @@ fn lr_is_preserved(join_type: JoinType) -> (bool, bool) {
         // filter its output satisfies is exact. The non-output side has no
         // output columns, so the column routing sends it nothing but
         // column-free filters; key filters reach it through the transfer in
-        // `HashJoinExec::gather_filters_for_pushdown`.
+        // `describe_parent_filters`.
         JoinType::LeftSemi | JoinType::RightSemi => (true, true),
         JoinType::LeftAnti | JoinType::LeftMark => (true, false),
         JoinType::RightAnti | JoinType::RightMark => (false, true),

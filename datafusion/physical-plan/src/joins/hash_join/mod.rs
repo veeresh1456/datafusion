@@ -4,6 +4,7 @@
 
 //! [`HashJoinExec`] Partitioned Hash Join Operator
 
+pub(in crate::joins) use exec::describe_parent_filters;
 pub use exec::{HashJoinExec, HashJoinExecBuilder, PreparedHashJoinBuild};
 /// # Public Only for Internal Use:
 ///

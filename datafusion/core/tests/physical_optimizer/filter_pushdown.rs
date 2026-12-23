@@ -57,7 +57,7 @@ use datafusion_physical_plan::{
         ChildrenPropertiesMode, ReplaceChildrenOptions, plan_contains_expression_id,
     },
     filter::{FilterExec, FilterExecBuilder},
-    joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode},
+    joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode, SortMergeJoinExec},
     projection::ProjectionExec,
     repartition::RepartitionExec,
     sorts::sort::SortExec,
@@ -2846,6 +2846,178 @@ async fn test_hashjoin_dynamic_filter_transferred_through_nested_join() {
     +----+----+-----+----+-----+
     ",
     );
+}
+
+/// A merge join of `left` (`l`, `left_val`) and `right` (`r`, `right_val`) on
+/// `l = r`, over scans that accept filters.
+fn sort_merge_join(join_type: JoinType) -> Arc<dyn ExecutionPlan> {
+    let left_schema = Arc::new(Schema::new(vec![
+        Field::new("l", DataType::Utf8, false),
+        Field::new("left_val", DataType::Utf8, false),
+    ]));
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("r", DataType::Utf8, false),
+        Field::new("right_val", DataType::Utf8, false),
+    ]));
+    let scan = |schema: &SchemaRef| {
+        TestScanBuilder::new(Arc::clone(schema))
+            .with_support(true)
+            .build()
+    };
+    Arc::new(
+        SortMergeJoinExec::try_new(
+            scan(&left_schema),
+            scan(&right_schema),
+            vec![(
+                col("l", &left_schema).unwrap(),
+                col("r", &right_schema).unwrap(),
+            )],
+            None,
+            join_type,
+            vec![SortOptions::default()],
+            datafusion_common::NullEquality::NullEqualsNothing,
+        )
+        .unwrap(),
+    )
+}
+
+/// A merge join routes a parent filter as a hash join does: a filter over a join
+/// key to both sides, one over another column to its own side.
+#[test]
+fn test_sort_merge_join_parent_filter_transferred_across_join_keys() {
+    let join = sort_merge_join(JoinType::Inner);
+    let key_filter = col_lit_predicate("l", "aa", &join.schema());
+    let value_filter = col_lit_predicate("right_val", "x", &join.schema());
+    let filter = Arc::new(FilterExec::try_new(key_filter, join).unwrap());
+    let plan = Arc::new(FilterExec::try_new(value_filter, filter).unwrap());
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, FilterPushdown::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - FilterExec: right_val@3 = x
+        -   FilterExec: l@0 = aa
+        -     SortMergeJoinExec: join_type=Inner, on=[(l@0, r@0)]
+        -       DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[l, left_val], file_type=test, pushdown_supported=true
+        -       DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[r, right_val], file_type=test, pushdown_supported=true
+      output:
+        Ok:
+          - SortMergeJoinExec: join_type=Inner, on=[(l@0, r@0)]
+          -   DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[l, left_val], file_type=test, pushdown_supported=true, predicate=l@0 = aa
+          -   DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[r, right_val], file_type=test, pushdown_supported=true, predicate=r@0 = aa AND right_val@1 = x
+    "
+    );
+}
+
+/// The side a left merge join pads with NULLs takes no parent filter: a row
+/// dropped there would come back as an unmatched one.
+#[test]
+fn test_sort_merge_join_parent_filter_left_join() {
+    let join = sort_merge_join(JoinType::Left);
+    let left_filter = col_lit_predicate("l", "aa", &join.schema());
+    let right_filter = col_lit_predicate("right_val", "x", &join.schema());
+    let filter = Arc::new(FilterExec::try_new(left_filter, join).unwrap());
+    let plan = Arc::new(FilterExec::try_new(right_filter, filter).unwrap());
+
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, FilterPushdown::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - FilterExec: right_val@3 = x
+        -   FilterExec: l@0 = aa
+        -     SortMergeJoinExec: join_type=Left, on=[(l@0, r@0)]
+        -       DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[l, left_val], file_type=test, pushdown_supported=true
+        -       DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[r, right_val], file_type=test, pushdown_supported=true
+      output:
+        Ok:
+          - FilterExec: right_val@3 = x
+          -   SortMergeJoinExec: join_type=Left, on=[(l@0, r@0)]
+          -     DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[l, left_val], file_type=test, pushdown_supported=true, predicate=l@0 = aa
+          -     DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[r, right_val], file_type=test, pushdown_supported=true
+    "
+    );
+}
+
+/// A hash join's dynamic filter passes a merge join below it and prunes both of
+/// that join's scans, the second through the merge join's keys.
+#[tokio::test]
+async fn test_hashjoin_dynamic_filter_through_sort_merge_join() {
+    let schema = |key: &str| -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new(key, DataType::Utf8, false)]))
+    };
+    let (top_schema, mid_schema, bottom_schema) = (schema("t"), schema("m"), schema("x"));
+    let scan = |schema: &SchemaRef, batch: RecordBatch| {
+        TestScanBuilder::new(Arc::clone(schema))
+            .with_support(true)
+            .with_batches(vec![batch])
+            .build()
+    };
+    let top_scan = scan(
+        &top_schema,
+        record_batch!(("t", Utf8, ["aa", "ab"])).unwrap(),
+    );
+    let mid_scan = scan(
+        &mid_schema,
+        record_batch!(("m", Utf8, ["aa", "ab", "ac", "ad"])).unwrap(),
+    );
+    let bottom_scan = scan(
+        &bottom_schema,
+        record_batch!(("x", Utf8, ["aa", "ab", "ac", "ad"])).unwrap(),
+    );
+
+    let merge_join = Arc::new(
+        SortMergeJoinExec::try_new(
+            Arc::clone(&mid_scan),
+            Arc::clone(&bottom_scan),
+            vec![(
+                col("m", &mid_schema).unwrap(),
+                col("x", &bottom_schema).unwrap(),
+            )],
+            None,
+            JoinType::Inner,
+            vec![SortOptions::default()],
+            datafusion_common::NullEquality::NullEqualsNothing,
+        )
+        .unwrap(),
+    );
+    let merge_schema = merge_join.schema();
+    let plan = Arc::new(
+        HashJoinExec::try_new(
+            top_scan,
+            merge_join,
+            vec![(
+                col("t", &top_schema).unwrap(),
+                col("m", &merge_schema).unwrap(),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            datafusion_common::NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap(),
+    ) as Arc<dyn ExecutionPlan>;
+
+    let mut config = ConfigOptions::default();
+    config.execution.parquet.pushdown_filters = true;
+    config.optimizer.enable_dynamic_filter_pushdown = true;
+    let (_, batches) = optimize_and_collect_pushdown_plan(plan, config).await;
+
+    for scan in [mid_scan, bottom_scan] {
+        assert_eq!(scan.metrics().unwrap().output_rows().unwrap(), 2);
+    }
+    let expected = [
+        "+----+----+----+",
+        "| t  | m  | x  |",
+        "+----+----+----+",
+        "| aa | aa | aa |",
+        "| ab | ab | ab |",
+        "+----+----+----+",
+    ];
+    assert_batches_eq!(expected, &batches);
 }
 
 #[test]
