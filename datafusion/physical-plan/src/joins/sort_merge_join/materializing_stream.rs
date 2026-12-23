@@ -25,6 +25,7 @@ use crate::joins::sort_merge_join::metrics::SortMergeJoinMetrics;
 use crate::joins::utils::{JoinFilter, JoinKeyComparator};
 use crate::metrics::Time;
 use crate::spill::spill_manager::SpillManager;
+use crate::spill::try_grow_to_make_progress;
 use crate::stream::{EmptyRecordBatchStream, ObservedStream, RecordBatchStreamAdapter};
 use crate::{PhysicalExpr, SendableRecordBatchStream};
 
@@ -246,8 +247,12 @@ pub(super) struct BufferedBatch {
     pub batch: BufferedBatchState,
     /// The range in which the rows share the same join key
     pub range: Range<usize>,
-    /// Array refs of the join key
+    /// Array refs of the join key. Empty for a spilled batch between the head
+    /// and the tail of its key group, whose keys are never compared again.
     pub join_arrays: Vec<ArrayRef>,
+    /// The file an `InMemory` batch was read back from, when the pool had no
+    /// memory for it: the batch leaves memory again after the next freeze.
+    pub spill_file: Option<Arc<dyn SpillFile>>,
     /// Buffered joined index (null joining buffered)
     pub null_joined: Vec<usize>,
     /// Size estimation used for reserving / releasing memory
@@ -266,6 +271,7 @@ pub(super) struct BufferedBatch {
     pub reserved_amount: usize,
     /// Tracks filter outcomes for buffered rows in full outer joins.
     /// Indexed by absolute row position within the batch. See [`FilterState`].
+    /// Empty for the other joins.
     pub join_filter_status: Vec<FilterState>,
     /// Current buffered batch number of rows. Equal to batch.num_rows()
     /// but if batch is spilled to disk this property is preferable
@@ -278,6 +284,7 @@ impl BufferedBatch {
         batch: RecordBatch,
         range: Range<usize>,
         on_column: &[PhysicalExprRef],
+        join_type: JoinType,
     ) -> Result<Self> {
         let join_arrays = join_arrays(&batch, on_column)?;
 
@@ -299,17 +306,29 @@ impl BufferedBatch {
             + size_of::<usize>();
 
         let num_rows = batch.num_rows();
+        let tracked_rows = if join_type == JoinType::Full {
+            num_rows
+        } else {
+            0
+        };
         Ok(BufferedBatch {
             batch: BufferedBatchState::InMemory(batch),
             range,
             join_arrays,
+            spill_file: None,
             null_joined: vec![],
             size_estimation,
             join_arrays_mem,
             reserved_amount: 0,
-            join_filter_status: vec![FilterState::Unvisited; num_rows],
+            join_filter_status: vec![FilterState::Unvisited; tracked_rows],
             num_rows,
         })
+    }
+
+    /// Whether a row of this batch matched on the join keys and then failed every
+    /// filter evaluation: a Full join emits it when the batch is dequeued.
+    fn has_rows_failing_filter(&self) -> bool {
+        self.join_filter_status.contains(&FilterState::AllFailed)
     }
 }
 
@@ -412,6 +431,9 @@ pub(super) struct MaterializingSortMergeJoinStream {
 
     /// Tracks the number of batches currently spilled
     pub spilled_batch_count: usize,
+
+    /// Indices of the batches holding a [`BufferedBatch::spill_file`]
+    pub read_back: Vec<usize>,
 
     /// Time spent doing the join's own work (including spill write and
     /// read-back). The clock is stopped while awaiting the child inputs or
@@ -670,6 +692,7 @@ impl MaterializingSortMergeJoinStream {
             runtime_env,
             spill_manager,
             spilled_batch_count: 0,
+            read_back: vec![],
             join_time,
             join_time_start: None,
             streamed_buffered_cmp: None,
@@ -1079,9 +1102,16 @@ impl MaterializingSortMergeJoinStream {
             }
         }
 
-        // Full Joins need to emit null-joined rows, so we need batches up to freeze_count
+        // Full Joins need to emit null-joined rows, so we need the batches up to freeze_count
+        // that have some
         if self.join_type == JoinType::Full {
-            needed.extend(0..buffered_freeze_count);
+            let freezing = self.buffered_data.batches.range(..buffered_freeze_count);
+            needed.extend(
+                freezing
+                    .enumerate()
+                    .filter(|(_, batch)| !batch.null_joined.is_empty())
+                    .map(|(idx, _)| idx),
+            );
         }
 
         needed.sort_unstable();
@@ -1110,13 +1140,19 @@ impl MaterializingSortMergeJoinStream {
 
                 match spill_stream.next().await.transpose()? {
                     Some(batch) => {
-                        // Transition the batch back to InMemory
-                        bb.batch = BufferedBatchState::InMemory(batch);
-                        self.spilled_batch_count -= 1;
                         // The batch is back in memory, so we must account for its size.
                         let newly_allocated =
                             bb.size_estimation.saturating_sub(bb.reserved_amount);
-                        self.reservation.grow(newly_allocated);
+                        if self.reservation.try_grow(newly_allocated).is_err() {
+                            // The freeze needs it all the same. Keep the file, to
+                            // let go of the batch after the freeze.
+                            self.reservation.grow(newly_allocated);
+                            bb.spill_file = Some(Arc::clone(spill_file));
+                            self.read_back.push(idx);
+                        }
+                        // Transition the batch back to InMemory
+                        bb.batch = BufferedBatchState::InMemory(batch);
+                        self.spilled_batch_count -= 1;
                         bb.reserved_amount = bb.size_estimation;
 
                         self.join_metrics
@@ -1131,6 +1167,44 @@ impl MaterializingSortMergeJoinStream {
         }
 
         Ok(())
+    }
+
+    /// Lets go of the batches read back for a freeze that the pool had no memory
+    /// for. The tail batch stays: the next key groups are likely in it, and a
+    /// freeze per streamed batch would read it again each time.
+    fn release_read_back_batches(&mut self) {
+        let tail = self.buffered_data.batches.len().saturating_sub(1);
+        for idx in std::mem::take(&mut self.read_back) {
+            if idx == tail {
+                self.read_back.push(idx);
+                continue;
+            }
+            let bb = &mut self.buffered_data.batches[idx];
+            if let Some(spill_file) = bb.spill_file.take() {
+                bb.batch = BufferedBatchState::Spilled(spill_file);
+                self.spilled_batch_count += 1;
+                self.reservation
+                    .shrink(bb.reserved_amount - bb.join_arrays_mem);
+                bb.reserved_amount = bb.join_arrays_mem;
+            }
+        }
+    }
+
+    /// Lets go of the join keys of the tail batch, spilled, once another batch
+    /// follows it in its key group: only the keys of the group's head and of its
+    /// tail are compared.
+    fn release_tail_join_arrays(&mut self) {
+        if self.buffered_data.batches.len() < 2 {
+            return;
+        }
+        let tail = self.buffered_data.tail_batch_mut();
+        if matches!(tail.batch, BufferedBatchState::Spilled(_)) {
+            tail.join_arrays = vec![];
+            tail.reserved_amount -= tail.join_arrays_mem;
+            self.reservation.shrink(tail.join_arrays_mem);
+            tail.join_arrays_mem = 0;
+            self.buffered_equality_cmp = None;
+        }
     }
 
     /// Sync fast path of advancing the streamed cursor: move to the next row
@@ -1171,6 +1245,7 @@ impl MaterializingSortMergeJoinStream {
                 Some(batch) => {
                     if batch.num_rows() > 0 {
                         self.freeze_streamed()?;
+                        self.release_read_back_batches();
                         self.join_metrics.input_batches().add(1);
                         self.join_metrics.input_rows().add(batch.num_rows());
                         self.streamed_batch =
@@ -1199,11 +1274,29 @@ impl MaterializingSortMergeJoinStream {
         if matches!(buffered_batch.batch, BufferedBatchState::Spilled(_)) {
             self.spilled_batch_count -= 1;
         }
+        self.read_back.retain_mut(|idx| match idx.checked_sub(1) {
+            Some(next) => {
+                *idx = next;
+                true
+            }
+            None => false,
+        });
         Some(buffered_batch)
     }
 
     fn allocate_reservation(&mut self, mut buffered_batch: BufferedBatch) -> Result<()> {
-        match self.reservation.try_grow(buffered_batch.size_estimation) {
+        // The merge needs the first batch, and a second one whenever a key group
+        // reaches into the next batch. It holds these two while the pool has
+        // memory left, even memory kept for consumers that cannot spill: it would
+        // otherwise write and read back a file for every batch of its input.
+        let size = buffered_batch.size_estimation;
+        let reserved = if self.buffered_data.batches.len() < 2 {
+            let pool = &self.runtime_env.memory_pool;
+            try_grow_to_make_progress(pool, &self.reservation, size)
+        } else {
+            self.reservation.try_grow(size)
+        };
+        match reserved {
             Ok(_) => {
                 buffered_batch.reserved_amount = buffered_batch.size_estimation;
                 self.join_metrics
@@ -1250,6 +1343,7 @@ impl MaterializingSortMergeJoinStream {
             Err(e) => exec_err!("{}. Disk spilling disabled.", e.message()),
         }?;
 
+        self.release_tail_join_arrays();
         self.buffered_data.batches.push_back(buffered_batch);
         Ok(())
     }
@@ -1330,8 +1424,11 @@ impl MaterializingSortMergeJoinStream {
                 // will be joined with the head batch in the next step.
                 break;
             }
-            // load the spilled head batch before dequeuing
-            let needed = self.get_required_batch_indices(1);
+            // load the spilled head batch before dequeuing, if it has rows to emit
+            let mut needed = self.get_required_batch_indices(1);
+            if self.buffered_data.head_batch().has_rows_failing_filter() {
+                needed.push(0);
+            }
             self.restore_spilled_batches(&needed).await?;
 
             self.freeze_dequeuing_buffered()?;
@@ -1339,6 +1436,7 @@ impl MaterializingSortMergeJoinStream {
                 self.produce_buffered_not_matched(&mut buffered_batch)?;
                 head_changed = true;
             }
+            self.release_read_back_batches();
         }
         if head_changed {
             self.streamed_buffered_cmp = None;
@@ -1368,8 +1466,12 @@ impl MaterializingSortMergeJoinStream {
                     self.join_metrics.input_rows().add(batch.num_rows());
 
                     if batch.num_rows() > 0 {
-                        let buffered_batch =
-                            BufferedBatch::try_new(batch, 0..1, &self.on_buffered)?;
+                        let buffered_batch = BufferedBatch::try_new(
+                            batch,
+                            0..1,
+                            &self.on_buffered,
+                            self.join_type,
+                        )?;
                         self.allocate_reservation(buffered_batch)?;
                         self.streamed_buffered_cmp = None;
                         return Ok(true);
@@ -1423,8 +1525,12 @@ impl MaterializingSortMergeJoinStream {
                         self.join_metrics.input_batches().add(1);
                         self.join_metrics.input_rows().add(batch.num_rows());
                         if batch.num_rows() > 0 {
-                            let buffered_batch =
-                                BufferedBatch::try_new(batch, 0..0, &self.on_buffered)?;
+                            let buffered_batch = BufferedBatch::try_new(
+                                batch,
+                                0..0,
+                                &self.on_buffered,
+                                self.join_type,
+                            )?;
                             self.allocate_reservation(buffered_batch)?;
                             self.buffered_equality_cmp = None;
                         }
@@ -1476,6 +1582,7 @@ impl MaterializingSortMergeJoinStream {
     fn freeze_all(&mut self) -> Result<()> {
         self.freeze_buffered(self.buffered_data.batches.len())?;
         self.freeze_streamed()?;
+        self.release_read_back_batches();
 
         // After freezing, metadata should be aligned
         self.joined_record_batches

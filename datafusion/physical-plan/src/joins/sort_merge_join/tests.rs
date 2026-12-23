@@ -3953,6 +3953,99 @@ async fn spill_with_filter_multi_batch() -> Result<()> {
     Ok(())
 }
 
+/// A buffered key group many times larger than the pool. Every streamed row reads
+/// it back from disk, and what one freeze has read must leave memory again before
+/// the next: the join must stay near the pool's limit whatever the group's size.
+/// A second group that matches nothing is read back only where it is emitted.
+#[tokio::test]
+async fn spilled_group_larger_than_the_pool_stays_on_disk() -> Result<()> {
+    const GROUP_BATCHES: i32 = 64;
+
+    let small = |names: [&str; 3]| {
+        build_table(
+            (names[0], &vec![0, 1, 2, 3, 4]),
+            (names[1], &vec![0, 1, 1, 1, 3]),
+            (names[2], &vec![0, 100, 900, 5000, 0]),
+        )
+    };
+    let large = |names: [&str; 3]| {
+        (0..2 * GROUP_BATCHES)
+            .map(|batch| {
+                let ids: Vec<i32> = (batch * 16..(batch + 1) * 16).collect();
+                let key = 1 + batch / GROUP_BATCHES;
+                build_table_i32(
+                    (names[0], &ids),
+                    (names[1], &vec![key; 16]),
+                    (names[2], &ids),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for join_type in [Inner, Left, Right, Full] {
+        // The streamed side is the left one, except in a Right join.
+        let (left, right, group) = if join_type == Right {
+            let large = large(["a1", "b1", "c1"]);
+            let left = build_table_from_batches(large.clone());
+            (left, small(["a2", "b2", "c2"]), large)
+        } else {
+            let large = large(["a2", "b2", "c2"]);
+            let right = build_table_from_batches(large.clone());
+            (small(["a1", "b1", "c1"]), right, large)
+        };
+        let group_bytes: usize = group[..GROUP_BATCHES as usize]
+            .iter()
+            .map(|batch| batch.get_array_memory_size())
+            .sum();
+        let on: JoinOn = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
+        )];
+
+        for filtered in [false, true] {
+            let run = async |memory_limit: usize| {
+                let filter = filtered
+                    .then(|| build_c1_lt_c2_filter(&left.schema(), &right.schema()));
+                let join = SortMergeJoinExec::try_new(
+                    Arc::clone(&left),
+                    Arc::clone(&right),
+                    on.clone(),
+                    filter,
+                    join_type,
+                    vec![SortOptions::default()],
+                    NullEquality::NullEqualsNothing,
+                )?;
+                let runtime = RuntimeEnvBuilder::new()
+                    .with_memory_limit(memory_limit, 1.0)
+                    .build_arc()?;
+                let task_ctx = Arc::new(
+                    TaskContext::default()
+                        .with_session_config(SessionConfig::default().with_batch_size(16))
+                        .with_runtime(Arc::clone(&runtime)),
+                );
+                let batches = common::collect(join.execute(0, task_ctx)?).await?;
+                assert_eq!(runtime.memory_pool.reserved(), 0);
+                let peak = join
+                    .metrics()
+                    .unwrap()
+                    .sum_by_name("peak_mem_used")
+                    .unwrap()
+                    .as_usize();
+                Ok::<_, DataFusionError>((batches_to_sort_string(&batches), peak))
+            };
+            let (expected, peak) = run(usize::MAX).await?;
+            assert!(peak >= group_bytes, "{join_type} holds the group in memory");
+            let (actual, peak) = run(group_bytes / 16).await?;
+            assert!(
+                peak <= group_bytes / 4,
+                "{join_type} filtered={filtered}: {peak} of {group_bytes} bytes held"
+            );
+            assert_eq!(actual, expected, "{join_type} filtered={filtered}");
+        }
+    }
+    Ok(())
+}
+
 /// FULL join where all buffered rows match on key but fail the filter.
 /// Verifies produce_buffered_not_matched emits null-joined rows under spill.
 #[tokio::test]
