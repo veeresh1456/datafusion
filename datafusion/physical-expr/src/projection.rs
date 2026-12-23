@@ -865,6 +865,10 @@ impl ProjectionExprs {
 /// taken over unchanged, and is kept as inexact. It says nothing of a computed
 /// value, which may be a small part of a wide column or larger than its inputs:
 /// the total is then unknown.
+///
+/// Where the input's total is unknown, only fixed widths make the output's known.
+/// A column's `byte_size` can be a size on disk, as a Parquet scan's is, which
+/// says too little of its size in memory to judge a side of a join by.
 fn projected_total_byte_size(
     exprs: &[ProjectionExpr],
     input_stats: &Statistics,
@@ -879,6 +883,9 @@ fn projected_total_byte_size(
     {
         let byte_size = match field.data_type().primitive_width() {
             Some(width) => input_stats.num_rows.multiply(&Precision::Exact(width)),
+            None if input_stats.total_byte_size == Precision::Absent => {
+                return Precision::Absent;
+            }
             None => col_stats.byte_size,
         };
         if byte_size == Precision::Absent
@@ -3371,9 +3378,9 @@ pub(crate) mod tests {
             Field::new("name", DataType::Utf8, false),
             Field::new("doc", DataType::Utf8, false),
         ]);
-        let input_stats = |name_bytes| Statistics {
+        let input_stats = |total_bytes, name_bytes| Statistics {
             num_rows: Precision::Exact(10),
-            total_byte_size: Precision::Inexact(100_000),
+            total_byte_size: total_bytes,
             column_statistics: vec![
                 ColumnStatistics::new_unknown(),
                 ColumnStatistics::new_unknown().with_byte_size(name_bytes),
@@ -3390,25 +3397,42 @@ pub(crate) mod tests {
                 column(name, index),
             ))
         };
+        let total = Precision::Inexact(100_000);
         let known = Precision::Inexact(200);
-        for (name_bytes, exprs, expected) in [
+        for (total_bytes, name_bytes, exprs, expected) in [
             // A column left out takes its bytes with it.
             (
+                total,
                 known,
                 vec![column("id", 0), column("name", 1)],
                 Precision::Inexact(280),
             ),
             // The input's total bounds a column of unknown size.
             (
+                total,
                 Precision::Absent,
                 vec![column("id", 0), column("name", 1)],
-                Precision::Inexact(100_000),
+                total,
             ),
             // It doesn't bound a computed value.
             (
+                total,
                 known,
                 vec![column("id", 0), concat("doc", 2)],
                 Precision::Absent,
+            ),
+            // Columns' sizes don't make up for an unknown total.
+            (
+                Precision::Absent,
+                known,
+                vec![column("id", 0), column("name", 1)],
+                Precision::Absent,
+            ),
+            (
+                Precision::Absent,
+                known,
+                vec![column("id", 0)],
+                Precision::Exact(80),
             ),
         ] {
             let projection = ProjectionExprs::new(
@@ -3418,7 +3442,7 @@ pub(crate) mod tests {
                     .map(|(i, expr)| ProjectionExpr::new(expr, format!("c{i}"))),
             );
             let output_stats = projection.project_statistics(
-                input_stats(name_bytes),
+                input_stats(total_bytes, name_bytes),
                 &projection.project_schema(&input_schema)?,
             )?;
             assert_eq!(output_stats.total_byte_size, expected);
