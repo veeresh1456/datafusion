@@ -1430,8 +1430,8 @@ fn split_binary_impl<'a>(
 ///
 /// Returns None if the filters array is empty.
 ///
-/// The filters keep their order, in a balanced tree: `n` of them are `log2(n)`
-/// deep.
+/// The filters keep their order: left-deep, or a balanced tree if there are more
+/// than 100.
 ///
 /// # Example
 /// ```
@@ -1456,8 +1456,8 @@ pub fn conjunction(filters: impl IntoIterator<Item = Expr>) -> Option<Expr> {
 ///
 /// Returns None if the filters array is empty.
 ///
-/// The filters keep their order, in a balanced tree: `n` of them are `log2(n)`
-/// deep.
+/// The filters keep their order: left-deep, or a balanced tree if there are more
+/// than 100.
 ///
 /// # Example
 /// ```
@@ -1476,19 +1476,25 @@ pub fn disjunction(filters: impl IntoIterator<Item = Expr>) -> Option<Expr> {
     balanced(filters.into_iter().collect(), Expr::or)
 }
 
-/// Joins `terms` in pairs, then the pairs, until one is left. A tree with a level
-/// for each term overflows the stack of the passes that recurse over it.
+/// The longest chain joined with a level for each term. An OR evaluates a term on
+/// the rows the terms before it leave, so another shape can evaluate, and fail, on
+/// other rows: only a chain whose depth is a danger gets one.
+const LEFT_DEEP_TERMS: usize = 100;
+
+/// Joins `terms` left-deep if there are at most [`LEFT_DEEP_TERMS`], else in
+/// left-deep groups of that many, the groups in pairs, then the pairs, until one is
+/// left: with a level for each term, the passes that recurse over the tree would
+/// overflow the stack. Any part of the tree has the shape its own terms would get,
+/// so a pass that splits and joins it again changes nothing.
 fn balanced(mut terms: Vec<Expr>, join: fn(Expr, Expr) -> Expr) -> Option<Expr> {
+    let mut width = LEFT_DEEP_TERMS;
     while terms.len() > 1 {
-        let mut joined = Vec::with_capacity(terms.len().div_ceil(2));
         let mut rest = terms.into_iter();
-        while let Some(left) = rest.next() {
-            joined.push(match rest.next() {
-                Some(right) => join(left, right),
-                None => left,
-            });
+        terms = Vec::new();
+        while let Some(first) = rest.next() {
+            terms.push(rest.by_ref().take(width - 1).fold(first, join));
         }
-        terms = joined;
+        width = 2;
     }
     terms.pop()
 }
@@ -2114,17 +2120,25 @@ mod tests {
     }
 
     #[test]
-    fn test_conjunction_and_disjunction_are_balanced() {
-        let terms = || ["a", "b", "c", "d", "e"].map(col);
+    fn test_long_conjunction_and_disjunction_are_balanced() {
+        let terms = |range: std::ops::Range<i32>| range.map(|i| col("a").eq(lit(i)));
+        let chain = |range| terms(range).reduce(Expr::and).unwrap();
 
-        // `[A, B, C, D, E]` --> `((A AND B) AND (C AND D)) AND E`
-        let [a, b, c, d, e] = terms();
-        let expected = a.and(b).and(c.and(d)).and(e);
-        assert_eq!(conjunction(terms()), Some(expected.clone()));
-        assert_eq!(split_conjunction_owned(expected), terms());
+        assert_eq!(conjunction(terms(0..100)), Some(chain(0..100)));
 
-        let [a, b, c, d, e] = terms();
-        assert_eq!(disjunction(terms()), Some(a.or(b).or(c.or(d)).or(e)));
+        let long = chain(0..100)
+            .and(chain(100..200))
+            .and(chain(200..300).and(chain(300..350)));
+        assert_eq!(conjunction(terms(0..350)), Some(long.clone()));
+        // Split and joined again, it is the same.
+        assert_eq!(
+            conjunction(split_conjunction_owned(long.clone())),
+            Some(long)
+        );
+
+        let chain = |range| terms(range).reduce(Expr::or).unwrap();
+        let long = chain(0..100).or(chain(100..101));
+        assert_eq!(disjunction(terms(0..101)), Some(long));
     }
 
     #[test]
