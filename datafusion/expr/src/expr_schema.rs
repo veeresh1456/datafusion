@@ -695,16 +695,25 @@ fn to_unnamed_field(expr: &Expr, schema: &dyn ExprSchema) -> Result<Arc<Field>> 
                 .iter()
                 .map(|e| to_unnamed_field(e, schema))
                 .collect::<Result<Vec<_>>>()?;
-            let new_fields = verify_function_arguments(func.as_ref(), &fields)?;
+            let return_field = |fields: &[FieldRef]| {
+                let new_fields = verify_function_arguments(func.as_ref(), fields)?;
 
-            let arguments = scalar_arguments_for_fields(args, &new_fields);
-            let argument_refs = arguments.iter().map(Option::as_ref).collect::<Vec<_>>();
-            let args = ReturnFieldArgs {
-                arg_fields: &new_fields,
-                scalar_arguments: &argument_refs,
+                let arguments = scalar_arguments_for_fields(args, &new_fields);
+                let argument_refs =
+                    arguments.iter().map(Option::as_ref).collect::<Vec<_>>();
+                func.return_field_from_args(ReturnFieldArgs {
+                    arg_fields: &new_fields,
+                    scalar_arguments: &argument_refs,
+                })
             };
-
-            func.return_field_from_args(args)
+            // A function's error may quote its arguments' names, so they are
+            // written once it refuses them.
+            return_field(&fields).or_else(|_| {
+                let named = args.iter().zip(&fields).map(|(arg, field)| {
+                    Arc::clone(field).renamed(&arg.qualified_name().1)
+                });
+                return_field(&named.collect::<Vec<_>>())
+            })
         }
         Expr::Cast(Cast { expr, field }) => to_unnamed_field(expr, schema)
             .map(|src| cast_output_field(&src, field, false)),
