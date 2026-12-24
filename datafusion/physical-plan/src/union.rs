@@ -18,6 +18,7 @@ use super::{
     PlanProperties, RecordBatchStream, SendableRecordBatchStream, Statistics,
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
+use crate::empty::EmptyExec;
 use crate::execution_plan::LimitBehavior;
 use crate::execution_plan::{
     CardinalityEffect, InvariantLevel, boundedness_from_children,
@@ -117,6 +118,13 @@ fn coerce_schema(
         .collect::<Result<Vec<_>>>()?;
 
     Ok(Arc::new(ProjectionExec::try_new(exprs, input)?))
+}
+
+/// Whether `input` is an [`EmptyExec`], below [`coerce_schema`]'s projection or not.
+fn is_empty(input: &Arc<dyn ExecutionPlan>) -> bool {
+    let projected = input.downcast_ref::<ProjectionExec>();
+    let input = projected.map_or(input, |projection| projection.input());
+    input.downcast_ref::<EmptyExec>().is_some()
 }
 
 /// `UnionExec`: `UNION ALL` execution plan.
@@ -224,9 +232,15 @@ impl UnionExec {
         inputs: &[Arc<dyn ExecutionPlan>],
         schema: SchemaRef,
     ) -> Result<PlanProperties> {
-        // Calculate equivalence properties:
-        let children_eqps = inputs
-            .iter()
+        // Calculate equivalence properties. An input without rows says nothing of
+        // the order: a union sent to one of several tasks holds an `EmptyExec`
+        // for each input that another task runs.
+        let mut children = inputs.iter().filter(|c| !is_empty(c)).collect::<Vec<_>>();
+        if children.is_empty() {
+            children = inputs.iter().collect();
+        }
+        let children_eqps = children
+            .into_iter()
             .map(|child| child.equivalence_properties().clone())
             .collect::<Vec<_>>();
         let eq_properties = calculate_union(children_eqps, schema)?;
