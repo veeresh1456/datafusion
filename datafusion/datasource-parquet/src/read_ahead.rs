@@ -81,11 +81,11 @@ pub(crate) fn next_row_groups(
     {
         let ranges =
             row_group_ranges(&mut plan, row_group, |page| columns.contains(&page.column));
-        // A store would read a small gap between the row groups too.
-        let near = ranges.first().is_some_and(|range| {
-            range.start != held.end
-                && range.start <= held.end + OBJECT_STORE_COALESCE_DEFAULT
-        });
+        // A store would read ranges of two row groups near each other in one
+        // request, with the gap, and a cache would keep them as one.
+        let near = ranges
+            .first()
+            .is_some_and(|range| range.start <= held.end + OBJECT_STORE_COALESCE_DEFAULT);
         held = ranges.iter().fold(held, Held::with);
         if near || held.bytes > max_bytes {
             break;
@@ -497,10 +497,10 @@ mod tests {
         assert_eq!(fetches.len(), 4);
     }
 
-    /// Ranges of two row groups near each other would be read with the gap
-    /// between them, but not those that adjoin.
+    /// Ranges of two row groups near each other, or adjoining, would become one
+    /// request: with the gap between them, and under another cache key.
     #[tokio::test]
-    async fn small_row_groups_are_read_as_before_if_a_gap_would_be_read() {
+    async fn small_row_groups_are_read_as_before() {
         let scan = |columns: &[usize]| Scan {
             small: true,
             ..Scan::of(columns)
@@ -508,6 +508,6 @@ mod tests {
         let (_, fetches) = scan(&[A]).ahead(8 * KIB * KIB).await;
         assert_eq!(fetches.len(), 4);
         let (_, fetches) = scan(&[A, C, B, PAD]).ahead(8 * KIB * KIB).await;
-        assert_eq!(fetches.len(), 1);
+        assert_eq!(fetches.len(), 4);
     }
 }
