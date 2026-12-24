@@ -436,7 +436,7 @@ impl CoalesceBatchesStream {
         let cloned_time = self.baseline_metrics.elapsed_compute().clone();
         loop {
             // If there is any completed batch ready, return it
-            if let Some(batch) = self.coalescer.next_completed_batch() {
+            if let Some(batch) = self.coalescer.next_completed_batch()? {
                 return Poll::Ready(Some(Ok(batch)));
             }
             if self.completed {

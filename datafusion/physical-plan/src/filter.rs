@@ -1726,7 +1726,7 @@ impl Stream for FilterExecStream {
         let elapsed_compute = self.metrics.baseline_metrics.elapsed_compute().clone();
         loop {
             // If there is a completed batch ready, return it
-            if let Some(batch) = self.batch_coalescer.next_completed_batch() {
+            if let Some(batch) = self.batch_coalescer.next_completed_batch()? {
                 self.metrics.selectivity.add_part(batch.num_rows());
                 let poll = Poll::Ready(Some(Ok(batch)));
                 return self.metrics.baseline_metrics.record_poll(poll);

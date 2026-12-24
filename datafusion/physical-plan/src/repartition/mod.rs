@@ -18,7 +18,7 @@ use super::metrics::{self, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use super::{
     DisplayAs, ExecutionPlanProperties, RecordBatchStream, SendableRecordBatchStream,
 };
-use crate::coalesce::LimitedBatchCoalescer;
+use crate::coalesce::{LimitedBatchCoalescer, compact_nested_views};
 use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
 use crate::hash_utils::create_hashes;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
@@ -279,15 +279,17 @@ impl SharedCoalescer {
     }
 
     /// Push `batch` into the coalescer and drain any newly completed
-    /// batches into `out`. The mutex is held only briefly.
+    /// batches into `out`. The mutex is held only briefly: values that need a
+    /// copy before they are gathered are copied before it is taken.
     fn push_and_drain(
         &self,
         batch: RecordBatch,
         out: &mut Vec<RecordBatch>,
     ) -> Result<()> {
+        let batch = compact_nested_views(batch)?;
         let mut c = self.inner.lock();
         c.push_batch(batch)?;
-        while let Some(b) = c.next_completed_batch() {
+        while let Some(b) = c.next_completed_batch()? {
             out.push(b);
         }
         Ok(())
@@ -304,7 +306,7 @@ impl SharedCoalescer {
         let mut acc = Vec::new();
         let mut c = self.inner.lock();
         c.finish()?;
-        while let Some(b) = c.next_completed_batch() {
+        while let Some(b) = c.next_completed_batch()? {
             acc.push(b);
         }
         Ok(acc)
