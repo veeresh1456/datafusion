@@ -18,7 +18,7 @@ use super::metrics::{self, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use super::{
     DisplayAs, ExecutionPlanProperties, RecordBatchStream, SendableRecordBatchStream,
 };
-use crate::coalesce::{LimitedBatchCoalescer, compact_nested_views};
+use crate::coalesce::{LimitedBatchCoalescer, compact_nested};
 use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
 use crate::hash_utils::create_hashes;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
@@ -259,16 +259,19 @@ impl OutputChannel {
 /// into it. The last task to call [`Self::finalize`] is the one that
 /// finalizes the coalescer and ships the residual batch.
 ///
-/// Cheap to [`Clone`]: both fields are [`Arc`]s.
+/// Cheap to [`Clone`]: its fields are [`Arc`]s and a number.
 #[derive(Clone)]
 struct SharedCoalescer {
     inner: Arc<Mutex<LimitedBatchCoalescer>>,
+    /// Batches of more rows are passed on as they are if nothing is buffered
+    max_gathered_rows: usize,
     active_senders: Arc<AtomicUsize>,
 }
 
 impl SharedCoalescer {
     fn new(schema: SchemaRef, target_batch_size: usize, num_senders: usize) -> Self {
         Self {
+            max_gathered_rows: target_batch_size / 2,
             inner: Arc::new(Mutex::new(LimitedBatchCoalescer::new(
                 schema,
                 target_batch_size,
@@ -286,7 +289,7 @@ impl SharedCoalescer {
         batch: RecordBatch,
         out: &mut Vec<RecordBatch>,
     ) -> Result<()> {
-        let batch = compact_nested_views(batch)?;
+        let batch = compact_nested(batch, self.max_gathered_rows)?;
         let mut c = self.inner.lock();
         c.push_batch(batch)?;
         while let Some(b) = c.next_completed_batch()? {

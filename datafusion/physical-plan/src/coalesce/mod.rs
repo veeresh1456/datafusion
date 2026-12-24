@@ -4,8 +4,7 @@
 
 use std::collections::VecDeque;
 
-use crate::spill::spilled_row_sizes::column_bytes;
-use crate::spill::{VIEW_SIZE_BYTES, gc_columns};
+use crate::spill::{VIEW_SIZE_BYTES, gc_columns, spilled_row_sizes::column_bytes};
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, UInt32Array};
 use arrow::buffer::Buffer;
 use arrow::compute::{BatchCoalescer, filter_record_batch, prep_null_mask_filter};
@@ -246,7 +245,7 @@ impl LimitedBatchCoalescer {
         {
             return Ok(self.inner.push_batch(batch)?);
         }
-        let batch = compact_nested_views(batch)?;
+        let batch = compact_nested(batch, usize::MAX)?;
         let mut bytes = self.measure(&batch);
         if buffered_rows > 0 && self.buffered.bytes + bytes > MAX_BATCH_BYTES {
             self.inner.finish_buffered_batch()?;
@@ -273,17 +272,16 @@ impl LimitedBatchCoalescer {
     /// Returns the bytes that `batch` adds to the buffered rows: the values that
     /// are copied, and the shared buffers that they don't hold yet.
     fn measure(&mut self, batch: &RecordBatch) -> usize {
-        let buffered = &mut self.buffered;
         let bytes = batch.columns().iter().map(|column| {
             let Some(buffers) = view_buffers(column) else {
                 if has_views(column.data_type()) {
-                    return buffered.shared.count_array(column);
+                    return self.buffered.shared.count_array(column);
                 }
                 return column_bytes(column);
             };
-            let left = MAX_BATCH_BYTES / 2 - buffered.unmeasured;
+            let left = MAX_BATCH_BYTES / 2 - self.buffered.unmeasured;
             if let Some(held) = capacity_within(buffers, left) {
-                buffered.unmeasured += held;
+                self.buffered.unmeasured += held;
                 return held;
             }
             // Arrow copies the values if they use under half of the buffers
@@ -291,7 +289,7 @@ impl LimitedBatchCoalescer {
             if capacity_within(buffers, 2 * used).is_none() {
                 return used;
             }
-            let shared = &mut buffered.shared;
+            let shared = &mut self.buffered.shared;
             buffers.iter().map(|b| shared.count_buffer(b)).sum()
         });
         bytes.sum()
@@ -339,9 +337,8 @@ fn view_buffers(column: &ArrayRef) -> Option<&[Buffer]> {
 
 /// Returns the bytes that `buffers` hold, if they are at most `max`.
 fn capacity_within(buffers: &[Buffer], max: usize) -> Option<usize> {
-    buffers.iter().try_fold(0, |bytes, buffer| {
-        Some(bytes + buffer.capacity()).filter(|bytes| *bytes <= max)
-    })
+    let mut buffers = buffers.iter();
+    buffers.try_fold(0, |n, b| Some(n + b.capacity()).filter(|n| *n <= max))
 }
 
 /// Returns false if the values of `column` have a fixed width, or are strings
@@ -375,10 +372,13 @@ fn copied_bytes(batch: &RecordBatch) -> usize {
 /// Copies the values of the structs and lists of views (jsonb is one) that use
 /// under half of the buffers they hold. Arrow does so for top-level views, but
 /// concatenates nested ones, which keeps every buffer of every input batch.
-pub(crate) fn compact_nested_views(batch: RecordBatch) -> Result<RecordBatch> {
+///
+/// A batch of over `max_rows` rows, which is not gathered, stays as it is.
+pub(crate) fn compact_nested(batch: RecordBatch, max_rows: usize) -> Result<RecordBatch> {
     let sparse = |i: &usize| {
         let column = batch.column(*i);
-        view_buffers(column).is_none()
+        batch.num_rows() <= max_rows
+            && view_buffers(column).is_none()
             && has_views(column.data_type())
             && RecordBatchMemoryCounter::new().count_array(column)
                 > 2 * column_bytes(column)
