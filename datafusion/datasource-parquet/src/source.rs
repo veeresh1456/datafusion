@@ -501,15 +501,11 @@ impl ParquetSource {
         self.table_parquet_options.global.max_in_list_size
     }
 
-    /// Fetch the columns that a file's next row groups need first together with
-    /// those of the row group being read, as long as one fetch holds at most
-    /// `max_bytes`, gaps that a store reads along included. `None`, the default,
-    /// fetches a row group once the one before it is decoded.
-    ///
-    /// Only what the scan reads in any case is fetched ahead: the columns of the
-    /// first pushed down filter, or the output's without one, and nothing if a
-    /// limit or a dynamic filter may end the scan inside the file. Not
-    /// serialized: set it where the plan runs.
+    /// Fetch the columns that a file's next row groups need first, the first
+    /// pushed down filter's or else the output's, together with those of the
+    /// row group being read, if one fetch then holds at most `max_bytes`. Off
+    /// by default, and if a limit or a dynamic filter may end the scan inside
+    /// the file. Not serialized: set it where the plan runs.
     pub fn with_read_ahead_bytes(mut self, max_bytes: Option<u64>) -> Self {
         self.read_ahead_bytes = max_bytes;
         self

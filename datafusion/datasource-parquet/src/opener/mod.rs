@@ -19,7 +19,6 @@ use crate::push_decoder::{
     DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, RgPlanEntry,
     RowFilterContext, RowGroupPruner,
 };
-use crate::read_ahead::ReadAhead;
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
 use crate::{
     BloomFilterStatistics, Int96Coercer, ParquetAccessPlan, ParquetFileMetrics,
@@ -1876,25 +1875,29 @@ impl RowGroupsPrunedParquetOpen {
         // Preserve the current policy for scans with selections. Enabling
         // runtime pruning for them is separate from adopting the local API
         // and is tracked in https://github.com/apache/datafusion/issues/24358.
-        let row_group_pruner =
-            match (&prepared.predicate, rg_plan.len() > 1, has_row_selection) {
-                (Some(predicate), true, false)
-                    if matches!(
-                        DynamicFilterTracking::classify(predicate),
-                        DynamicFilterTracking::Watching(_)
-                    ) =>
-                {
-                    Some(RowGroupPruner::new(
-                        Arc::clone(predicate),
-                        Arc::clone(&prepared.physical_file_schema),
-                        Arc::clone(reader_metadata.metadata()),
-                        prepared.predicate_creation_errors.clone(),
-                        prepared.file_metrics.predicate_evaluation_errors.clone(),
-                        prepared.max_in_list_size,
-                    ))
-                }
-                _ => None,
-            };
+        let may_change = rg_plan.len() > 1
+            && prepared.predicate.as_ref().is_some_and(|predicate| {
+                matches!(
+                    DynamicFilterTracking::classify(predicate),
+                    DynamicFilterTracking::Watching(_)
+                )
+            });
+        let row_group_pruner = match (&prepared.predicate, has_row_selection) {
+            (Some(predicate), false) if may_change => Some(RowGroupPruner::new(
+                Arc::clone(predicate),
+                Arc::clone(&prepared.physical_file_schema),
+                Arc::clone(reader_metadata.metadata()),
+                prepared.predicate_creation_errors.clone(),
+                prepared.file_metrics.predicate_evaluation_errors.clone(),
+                prepared.max_in_list_size,
+            )),
+            _ => None,
+        };
+        // Such a filter or a limit may end the scan inside the file, so nothing
+        // is fetched before it is read.
+        let read_ahead_bytes = prepared
+            .read_ahead_bytes
+            .filter(|_| rg_plan.len() > 1 && prepared.limit.is_none() && !may_change);
         let row_groups_pruned_dynamic = prepared
             .file_metrics
             .row_groups_pruned_dynamic_filter
@@ -1914,11 +1917,7 @@ impl RowGroupsPrunedParquetOpen {
             row_filter_context,
             filter_installed,
             row_filter_skipped_fully_matched,
-            read_ahead: ReadAhead::for_file(
-                prepared.read_ahead_bytes,
-                prepared.limit,
-                prepared.predicate.as_ref(),
-            ),
+            read_ahead_bytes,
             byte_progress,
         }
         .into_stream();

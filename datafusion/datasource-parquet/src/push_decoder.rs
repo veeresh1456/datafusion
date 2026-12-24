@@ -51,7 +51,7 @@ use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use crate::ParquetFileMetrics;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
-use crate::read_ahead::ReadAhead;
+use crate::read_ahead;
 use crate::row_filter::{
     PrebuiltRowFilterCandidate, prebuild_row_filter_candidates, row_filter_from_prebuilt,
 };
@@ -304,8 +304,9 @@ pub(crate) struct PushDecoderStreamState {
     /// [`RowFilter`] (registered on first use so scans that never suppress
     /// don't carry a zero-valued counter).
     pub(crate) row_filter_skipped_fully_matched: RowFilterSkippedFullyMatchedMetric,
-    /// `None` when row groups are fetched one at a time.
-    pub(crate) read_ahead: Option<ReadAhead>,
+    /// The most bytes that one fetch for several row groups may hold. `None`
+    /// when they are fetched one at a time.
+    pub(crate) read_ahead_bytes: Option<u64>,
     /// How much of this file range the scan has finished with. Credited a row
     /// group at a time as they are decoded or skipped, and topped up to the
     /// full range when the stream is dropped.
@@ -502,16 +503,17 @@ impl PushDecoderStreamState {
             let decoder = self.decoder.as_mut().expect("decoder present");
             match decoder.try_next_reader() {
                 Ok(DecodeResult::NeedsData(mut ranges)) => {
-                    if let Some(read_ahead) = &self.read_ahead {
+                    if let Some(max_bytes) = self.read_ahead_bytes {
                         let filter_installed = self
                             .row_filter_context
                             .is_some()
                             .then_some(self.filter_installed);
-                        let ahead = read_ahead.next_row_groups(
+                        let ahead = read_ahead::next_row_groups(
                             decoder,
                             &ranges,
                             &self.rg_plan,
                             filter_installed,
+                            max_bytes,
                         );
                         ranges.extend(ahead);
                     }
