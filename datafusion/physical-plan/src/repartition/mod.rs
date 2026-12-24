@@ -2124,6 +2124,17 @@ impl ExecutionPlan for RepartitionExec {
     }
 }
 
+/// Whether every leaf of `plan` is an `EmptyExec`: one of several tasks may hold only
+/// a union's inputs that have no rows, or that another task runs.
+#[cfg(feature = "proto")]
+fn without_rows(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let children = plan.children();
+    if children.is_empty() {
+        return plan.downcast_ref::<crate::empty::EmptyExec>().is_some();
+    }
+    children.into_iter().all(without_rows)
+}
+
 #[cfg(feature = "proto")]
 impl RepartitionExec {
     /// Reconstruct a [`RepartitionExec`] from its protobuf representation.
@@ -2166,7 +2177,9 @@ impl RepartitionExec {
             repart_exec = repart_exec.with_preserve_order();
             // The plan above was made for this order: without it, a sort-merge
             // join, for one, misses matches and says nothing.
-            if repart_exec.input.output_ordering().is_none() {
+            if repart_exec.input.output_ordering().is_none()
+                && !without_rows(&repart_exec.input)
+            {
                 return internal_err!(
                     "RepartitionExec keeps its input's order, but its decoded input, {}, has none",
                     repart_exec.input.name()
