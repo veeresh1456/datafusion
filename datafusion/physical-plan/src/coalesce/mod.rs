@@ -60,11 +60,11 @@ pub enum PushBatchStatus {
 struct BufferedBytes {
     /// All of them
     bytes: usize,
-    /// Those of views whose buffers are only added up. No row is looked at
-    /// until they are half of [`MAX_BATCH_BYTES`], so short values never are.
+    /// The buffers of the views that were not looked at. No row is until these
+    /// come to half of [`MAX_BATCH_BYTES`], so short values never are.
     unmeasured: usize,
-    /// The shared buffers, each counted once. The buffered rows keep them
-    /// alive, so no other buffer can take the address of one.
+    /// The buffers that the rows share. The rows keep them alive, so no other
+    /// buffer can take the address of one.
     shared: RecordBatchMemoryCounter,
 }
 
@@ -205,7 +205,38 @@ impl LimitedBatchCoalescer {
             self.waiting.push_back((batch, filter.clone()));
             return Ok(());
         }
-        self.gather(filter_record_batch(&batch, filter)?)
+        let kept = filter_record_batch(&batch, filter)?;
+        if kept.num_rows() == batch.num_rows() {
+            return self.gather(kept);
+        }
+        self.gather_picked(kept)
+    }
+
+    /// Adds rows picked from a batch that is dropped then. Structs and lists of
+    /// views (jsonb is one) that use under half of the buffers they hold are
+    /// copied, which frees those. Arrow does so for top-level views, but
+    /// concatenates nested ones, which keeps every buffer of every input batch.
+    ///
+    /// No more than [`MAX_BATCH_BYTES`] are copied: rows that share a long value
+    /// would each get their own.
+    fn gather_picked(&mut self, batch: RecordBatch) -> Result<()> {
+        let mut left = MAX_BATCH_BYTES;
+        let mut sparse = vec![];
+        for (i, column) in batch.columns().iter().enumerate() {
+            if !column.data_type().is_nested() || !has_views(column.data_type()) {
+                continue;
+            }
+            let bytes = column_bytes(column);
+            let held = RecordBatchMemoryCounter::new().count_array(column);
+            if bytes <= left && held > 2 * bytes {
+                left -= bytes;
+                sparse.push(i);
+            }
+        }
+        match batch.num_rows() == 0 || sparse.is_empty() {
+            true => self.gather(batch),
+            false => self.gather(gc_columns(&batch, &sparse)?),
+        }
     }
 
     fn gather_waiting(&mut self) -> Result<()> {
@@ -231,7 +262,7 @@ impl LimitedBatchCoalescer {
         }
         let kept = (0..rows).filter(|row| mask.is_valid(*row) && mask.value(*row));
         let rows = UInt32Array::from_iter_values(kept.map(|row| row as u32));
-        self.gather(take_record_batch(&batch, &rows)?)
+        self.gather_picked(take_record_batch(&batch, &rows)?)
     }
 
     /// Adds `batch`, ending the buffered output batch first if both together
@@ -245,23 +276,22 @@ impl LimitedBatchCoalescer {
         {
             return Ok(self.inner.push_batch(batch)?);
         }
-        let batch = compact_nested(batch, usize::MAX)?;
-        let mut bytes = self.measure(&batch);
+        let rows = batch.num_rows();
+        let (copied, shared) = self.measure(&batch);
+        let mut bytes = copied + shared;
         if buffered_rows > 0 && self.buffered.bytes + bytes > MAX_BATCH_BYTES {
             self.inner.finish_buffered_batch()?;
             buffered_rows = 0;
         }
         if buffered_rows == 0 {
             self.buffered = BufferedBytes::default();
-            bytes = self.measure(&batch);
-        }
-        if bytes > MAX_BATCH_BYTES && copied_bytes(&batch) <= MAX_BATCH_BYTES {
-            // The next batches may share the buffers that are past the limit by
-            // themselves (a join's do), and add little: leave them room
-            bytes = MAX_BATCH_BYTES / 2;
+            let (copied, shared) = self.measure(&batch);
+            // The next batches may share the same buffers (a join's do) and add
+            // little: leave them room, or every batch would end after one push
+            bytes = copied + shared.min(MAX_BATCH_BYTES / 2);
         }
         self.inner.push_batch(batch)?;
-        if self.inner.get_buffered_rows() < buffered_rows {
+        if self.inner.get_buffered_rows() < buffered_rows + rows {
             // Completed by rows: the rest of `batch` begins the next one
             self.buffered = BufferedBytes::default();
         }
@@ -269,30 +299,38 @@ impl LimitedBatchCoalescer {
         Ok(())
     }
 
-    /// Returns the bytes that `batch` adds to the buffered rows: the values that
-    /// are copied, and the shared buffers that they don't hold yet.
-    fn measure(&mut self, batch: &RecordBatch) -> usize {
-        let bytes = batch.columns().iter().map(|column| {
+    /// Returns the bytes of the rows of `batch` that are copied when they are
+    /// gathered, and of those that stay shared. Of the shared ones, those in
+    /// buffers that the buffered rows hold already count nothing.
+    fn measure(&mut self, batch: &RecordBatch) -> (usize, usize) {
+        let buffered = &mut self.buffered;
+        let (mut copied, mut shared) = (0, 0);
+        for column in batch.columns() {
             let Some(buffers) = view_buffers(column) else {
-                if has_views(column.data_type()) {
-                    return self.buffered.shared.count_array(column);
+                let bytes = column_bytes(column);
+                match has_views(column.data_type()) {
+                    true => shared += bytes.min(buffered.shared.count_array(column)),
+                    false => copied += bytes,
                 }
-                return column_bytes(column);
+                continue;
             };
-            let left = MAX_BATCH_BYTES / 2 - self.buffered.unmeasured;
-            if let Some(held) = capacity_within(buffers, left) {
-                self.buffered.unmeasured += held;
-                return held;
-            }
-            // Arrow copies the values if they use under half of the buffers
-            let used = column_bytes(column) - VIEW_SIZE_BYTES * column.len();
-            if capacity_within(buffers, 2 * used).is_none() {
-                return used;
-            }
-            let shared = &mut self.buffered.shared;
-            buffers.iter().map(|b| shared.count_buffer(b)).sum()
-        });
-        bytes.sum()
+            let left = MAX_BATCH_BYTES / 2 - buffered.unmeasured;
+            let bytes = if let Some(held) = capacity_within(buffers, left) {
+                buffered.unmeasured += held;
+                held
+            } else {
+                let bytes = column_bytes(column) - VIEW_SIZE_BYTES * column.len();
+                // Arrow copies the values if they use under half of the buffers
+                if capacity_within(buffers, 2 * bytes).is_none() {
+                    copied += bytes;
+                    continue;
+                }
+                bytes
+            };
+            let new = buffers.iter().map(|b| buffered.shared.count_buffer(b));
+            shared += bytes.min(new.sum());
+        }
+        (copied, shared)
     }
 
     /// Return true if there is no data buffered
@@ -367,29 +405,6 @@ fn has_views(data_type: &DataType) -> bool {
 fn copied_bytes(batch: &RecordBatch) -> usize {
     let columns = batch.columns().iter().filter(|c| !has_views(c.data_type()));
     columns.map(|column| column_bytes(column)).sum()
-}
-
-/// Copies the values of the structs and lists of views (jsonb is one) that use
-/// under half of the buffers they hold. Arrow does so for top-level views, but
-/// concatenates nested ones, which keeps every buffer of every input batch.
-///
-/// A batch of over `max_rows` rows, which is not gathered, stays as it is.
-pub(crate) fn compact_nested(batch: RecordBatch, max_rows: usize) -> Result<RecordBatch> {
-    let sparse = |i: &usize| {
-        let column = batch.column(*i);
-        batch.num_rows() <= max_rows
-            && view_buffers(column).is_none()
-            && has_views(column.data_type())
-            && RecordBatchMemoryCounter::new().count_array(column)
-                > 2 * column_bytes(column)
-    };
-    let columns: Vec<usize> = (0..batch.num_columns()).filter(sparse).collect();
-    if columns.is_empty() {
-        return Ok(batch);
-    }
-    // A slice of a list still has the elements of every row: `take` drops them
-    let rows = UInt32Array::from_iter_values(0..batch.num_rows() as u32);
-    gc_columns(&take_record_batch(&batch, &rows)?, &columns)
 }
 
 #[cfg(test)]
@@ -701,26 +716,83 @@ mod tests {
     #[test]
     fn test_shared_views_are_not_cut() {
         for bytes in [4 * MIB, 20 * MIB] {
-            let text = long_views(1, bytes);
             let rows = UInt32Array::from(vec![0; 100]);
-            let shared = arrow::compute::take(&text, &rows, None).unwrap();
-            let batches: Vec<_> = (0..5)
-                .map(|i| numbered(100 * i, Arc::clone(&shared)))
-                .collect();
-            let mut coalescer =
-                LimitedBatchCoalescer::new(batches[0].schema(), 8192, None);
-            for batch in batches {
-                coalescer.push_batch(batch).unwrap();
+            let shared = || {
+                let text = long_views(1, bytes);
+                arrow::compute::take(&text, &rows, None).unwrap()
+            };
+            let columns = RecordBatch::try_from_iter([("a", shared()), ("b", shared())]);
+            let batch = columns.unwrap();
+            let mut coalescer = LimitedBatchCoalescer::new(batch.schema(), 8192, None);
+            for _ in 0..50 {
+                coalescer.push_batch(batch.clone()).unwrap();
             }
             coalescer.finish().unwrap();
             let output = coalescer.next_completed_batch().unwrap().unwrap();
-            assert_eq!(output.num_rows(), 500);
-            assert!(held_bytes(&output) < bytes + MIB);
+            assert_eq!(output.num_rows(), 5000);
+            assert!(held_bytes(&output) < 2 * bytes + MIB);
             assert!(coalescer.is_empty());
         }
     }
 
-    /// A few rows of structs or lists of views don't keep the buffers of all.
+    /// Output batches that end by rows and by bytes in turn lose no row.
+    #[test]
+    fn test_long_views_end_by_rows_or_bytes() {
+        let batches: Vec<_> = (0..6)
+            .map(|i| numbered(3 * i, long_views(3, MIB)))
+            .collect();
+        let expected = concat_batches(&batches[0].schema(), &batches).unwrap();
+        let mut coalescer = LimitedBatchCoalescer::new(expected.schema(), 8, None);
+        for batch in batches {
+            coalescer.push_batch(batch).unwrap();
+        }
+        let output = finish_and_check(coalescer, &expected);
+        let rows: Vec<_> = output.iter().map(|batch| batch.num_rows()).collect();
+        assert_eq!(rows, [8, 7, 3]);
+    }
+
+    /// The stream ends after rows that wait to be cut and are all left out.
+    #[test]
+    fn test_last_waiting_rows_left_out() {
+        let texts = LargeStringArray::from(vec!["x".repeat(MIB); 24]);
+        let batch = numbered(0, Arc::new(texts));
+        let filter = BooleanArray::from_iter((0..24).map(|i| Some(i < 4)));
+        let mut coalescer = LimitedBatchCoalescer::new(batch.schema(), 8192, None);
+        coalescer
+            .push_batch_with_filter(batch.clone(), &filter)
+            .unwrap();
+        coalescer.finish().unwrap();
+        let output = coalescer.next_completed_batch().unwrap().unwrap();
+        assert!(output == batch.slice(0, 4));
+        assert!(coalescer.next_completed_batch().unwrap().is_none());
+        assert!(coalescer.is_empty());
+    }
+
+    /// Rows that share a nested value aren't given a copy each: not by a join,
+    /// nor by a filter when the copies would pass 10 MiB.
+    #[test]
+    fn test_shared_nested_views_are_not_copied() {
+        let rows = UInt32Array::from(vec![0; 13]);
+        let views = arrow::compute::take(&long_views(30, MIB), &rows, None).unwrap();
+        let field = Arc::new(Field::new("v", DataType::Utf8View, true));
+        let batch = numbered(0, Arc::new(StructArray::from(vec![(field, views)])));
+        let filter = BooleanArray::from_iter((0..13).map(|i| Some(i > 0)));
+        for filtered in [false, true] {
+            let mut coalescer = LimitedBatchCoalescer::new(batch.schema(), 8192, None);
+            match filtered {
+                true => coalescer.push_batch_with_filter(batch.clone(), &filter),
+                false => coalescer.push_batch(batch.slice(1, 12)),
+            }
+            .unwrap();
+            let output = finish_and_check(coalescer, &batch.slice(1, 12));
+            let mut held = RecordBatchMemoryCounter::new();
+            held.count_batch(&batch);
+            assert!(held.count_batch(&output[0]) < MIB);
+        }
+    }
+
+    /// A few rows of structs or lists of views that a filter keeps don't hold
+    /// the buffers of all.
     #[test]
     fn test_nested_views_are_compacted() {
         let views = long_views(100, MIB / 100);
@@ -732,8 +804,12 @@ mod tests {
             let batch = numbered(0, nested);
             let mut coalescer = LimitedBatchCoalescer::new(batch.schema(), 8192, None);
             let slices: Vec<_> = (0..20).map(|i| batch.slice(5 * i, 1)).collect();
-            for slice in &slices {
-                coalescer.push_batch(slice.clone()).unwrap();
+            for i in 0..20 {
+                let filter = (0..100).map(|row| Some(row == 5 * i));
+                let filter = BooleanArray::from_iter(filter);
+                coalescer
+                    .push_batch_with_filter(batch.clone(), &filter)
+                    .unwrap();
             }
             let expected = concat_batches(&batch.schema(), &slices).unwrap();
             let output = finish_and_check(coalescer, &expected);
