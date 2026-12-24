@@ -371,6 +371,14 @@ impl ParquetSource {
         conf
     }
 
+    /// A copy of this source with `projection`, over its table schema, in place of its own.
+    /// All else is kept, the row group order that sort pushdown chose too.
+    pub fn with_projection(&self, projection: ProjectionExprs) -> Self {
+        let mut conf = self.clone();
+        conf.projection = projection;
+        conf
+    }
+
     /// Set the encryption factory to use to generate file decryption properties
     #[cfg(feature = "parquet_encryption")]
     pub fn with_encryption_factory(
@@ -1625,6 +1633,34 @@ mod tests {
             inner_parquet.reverse_row_groups(),
             "DESC request must set reverse_row_groups",
         );
+    }
+
+    /// A source given another projection still reads its row groups in the
+    /// order sort pushdown chose, under the same predicate.
+    #[test]
+    fn with_projection_keeps_the_pushed_down_order() {
+        use datafusion_physical_expr::EquivalenceProperties;
+        use datafusion_physical_expr::expressions::lit;
+        use pushdown_sort_helpers::*;
+
+        let schema = schema_with_a_int();
+        let source = ParquetSource::new(Arc::clone(&schema)).with_predicate(lit(true));
+        let order = vec![sort_expr_on(&schema, "a", true)];
+        let eq = EquivalenceProperties::new(Arc::clone(&schema));
+        let SortOrderPushdownResult::Inexact { inner } =
+            source.try_pushdown_sort(&order, &eq).unwrap()
+        else {
+            panic!("expected Inexact, got a different variant");
+        };
+        let sorted = inner.downcast_ref::<ParquetSource>().unwrap();
+
+        let none = sorted.with_projection(ProjectionExprs::from_indices(&[], &schema));
+
+        assert_eq!(none.projection().unwrap().iter().count(), 0);
+        assert!(none.filter().is_some());
+        assert!(none.reverse_row_groups());
+        assert_eq!(none.sort_order_for_reorder, sorted.sort_order_for_reorder);
+        assert!(none.sort_order_for_reorder.is_some());
     }
 
     /// A non-`Column` leading sort expression (e.g. `a + 1`,
