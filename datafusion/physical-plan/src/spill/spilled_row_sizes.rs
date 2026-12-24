@@ -94,6 +94,12 @@ impl SpilledRowSizes {
     }
 }
 
+/// Returns the bytes that the rows of `array` take, as [`SpilledRowSizes`]
+/// counts them.
+pub(crate) fn column_bytes(array: &dyn Array) -> usize {
+    ColumnSize::new(array).rows(0, array.len())
+}
+
 /// Size model of one column, see [`SpilledRowSizes`].
 enum ColumnSize {
     /// Every row takes the same number of bytes.

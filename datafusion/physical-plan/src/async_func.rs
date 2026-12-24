@@ -370,7 +370,7 @@ impl Stream for CoalesceInputStream {
         let mut completed = false;
 
         loop {
-            if let Some(batch) = self.batch_coalescer.next_completed_batch() {
+            if let Some(batch) = self.batch_coalescer.next_completed_batch()? {
                 return Poll::Ready(Some(Ok(batch)));
             }
 

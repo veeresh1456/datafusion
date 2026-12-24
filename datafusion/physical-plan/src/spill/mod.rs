@@ -736,7 +736,7 @@ fn get_max_alignment_for_schema(schema: &Schema) -> usize {
 
 /// Size of a single view structure in StringView/BinaryView arrays (in bytes).
 /// Each view is 16 bytes: 4 bytes length + 4 bytes prefix + 8 bytes buffer ID/offset.
-const VIEW_SIZE_BYTES: usize = 16;
+pub(crate) const VIEW_SIZE_BYTES: usize = 16;
 
 /// Compacts view buffers and oversized dictionaries before spilling.
 ///

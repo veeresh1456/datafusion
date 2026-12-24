@@ -701,7 +701,7 @@ impl HashJoinStream {
     ) -> Poll<Option<Result<RecordBatch>>> {
         loop {
             // First, check if we have any completed batches ready to emit
-            if let Some(batch) = self.output_buffer.next_completed_batch() {
+            if let Some(batch) = self.output_buffer.next_completed_batch()? {
                 return self
                     .join_metrics
                     .baseline

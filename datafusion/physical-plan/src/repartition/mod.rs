@@ -287,7 +287,7 @@ impl SharedCoalescer {
     ) -> Result<()> {
         let mut c = self.inner.lock();
         c.push_batch(batch)?;
-        while let Some(b) = c.next_completed_batch() {
+        while let Some(b) = c.next_completed_batch()? {
             out.push(b);
         }
         Ok(())
@@ -304,7 +304,7 @@ impl SharedCoalescer {
         let mut acc = Vec::new();
         let mut c = self.inner.lock();
         c.finish()?;
-        while let Some(b) = c.next_completed_batch() {
+        while let Some(b) = c.next_completed_batch()? {
             acc.push(b);
         }
         Ok(acc)

@@ -192,6 +192,13 @@ impl RecordBatchMemoryCounter {
         self.memory_usage - previous_memory_usage
     }
 
+    /// Count `buffer`, returning its size if it has not been counted before.
+    pub fn count_buffer(&mut self, buffer: &Buffer) -> usize {
+        let previous_memory_usage = self.memory_usage;
+        self.visit(buffer);
+        self.memory_usage - previous_memory_usage
+    }
+
     /// Counts unique buffers and Array objects retained by `batch`.
     ///
     /// This is useful for accounting a sequence of batches at an operator
