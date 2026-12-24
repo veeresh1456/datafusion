@@ -2164,6 +2164,14 @@ impl RepartitionExec {
         let mut repart_exec = RepartitionExec::try_new(input, partitioning)?;
         if *preserve_order {
             repart_exec = repart_exec.with_preserve_order();
+            // The plan above was made for this order: without it, a sort-merge
+            // join, for one, misses matches and says nothing.
+            if repart_exec.input.output_ordering().is_none() {
+                return internal_err!(
+                    "RepartitionExec keeps its input's order, but its decoded input, {}, has none",
+                    repart_exec.input.name()
+                );
+            }
         }
         Ok(Arc::new(repart_exec))
     }
