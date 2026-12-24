@@ -103,5 +103,11 @@ pub fn try_from_proto(
     }
     let table = GenerateSeriesTable::new(Arc::clone(&schema), args);
     let generator = table.as_generator(target_batch_size)?;
-    Ok(Arc::new(LazyMemoryExec::try_new(schema, vec![generator])?))
+    let mut exec = LazyMemoryExec::try_new(schema, vec![generator])?;
+    // The same order as `scan` states: the plan above was made for it, and an
+    // operator that keeps an order drops it silently when its input has none.
+    if let Some(ordering) = table.output_ordering(exec.schema().as_ref()) {
+        exec.add_ordering([ordering]);
+    }
+    Ok(Arc::new(exec))
 }
