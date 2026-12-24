@@ -309,6 +309,8 @@ pub struct ParquetSource {
     /// Sort order driving `PreparedAccessPlan::reorder_by_statistics`
     /// in the opener.
     sort_order_for_reorder: Option<LexOrdering>,
+    /// See [`Self::with_read_ahead_bytes`].
+    read_ahead_bytes: Option<u64>,
 }
 
 impl ParquetSource {
@@ -336,6 +338,7 @@ impl ParquetSource {
             encryption_factory: None,
             reverse_row_groups: false,
             sort_order_for_reorder: None,
+            read_ahead_bytes: None,
         }
     }
 
@@ -498,6 +501,25 @@ impl ParquetSource {
         self.table_parquet_options.global.max_in_list_size
     }
 
+    /// Fetch the columns that a file's next row groups need first together with
+    /// those of the row group being read, as long as one fetch holds at most
+    /// `max_bytes`, gaps that a store reads along included. `None`, the default,
+    /// fetches a row group once the one before it is decoded.
+    ///
+    /// Only what the scan reads in any case is fetched ahead: the columns of the
+    /// first pushed down filter, or the output's without one, and nothing if a
+    /// limit or a dynamic filter may end the scan inside the file. Not
+    /// serialized: set it where the plan runs.
+    pub fn with_read_ahead_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.read_ahead_bytes = max_bytes;
+        self
+    }
+
+    /// The value set by [`Self::with_read_ahead_bytes`].
+    pub fn read_ahead_bytes(&self) -> Option<u64> {
+        self.read_ahead_bytes
+    }
+
     #[cfg(feature = "parquet_encryption")]
     fn get_encryption_factory_with_config(
         &self,
@@ -637,6 +659,7 @@ impl FileSource for ParquetSource {
                 .table_parquet_options
                 .global
                 .row_group_range_assignment,
+            read_ahead_bytes: self.read_ahead_bytes,
             reverse_row_groups: self.reverse_row_groups,
             sort_order_for_reorder: self.sort_order_for_reorder.clone(),
             virtual_state,
@@ -1102,6 +1125,8 @@ impl FileSource for ParquetSource {
                 encryption_factory: _,
             reverse_row_groups,
             sort_order_for_reorder,
+            // Set where the plan runs.
+            read_ahead_bytes: _,
         } = self;
 
         if schema_provider.is_some() {

@@ -19,6 +19,7 @@ use crate::push_decoder::{
     DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, RgPlanEntry,
     RowFilterContext, RowGroupPruner,
 };
+use crate::read_ahead::ReadAhead;
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
 use crate::{
     BloomFilterStatistics, Int96Coercer, ParquetAccessPlan, ParquetFileMetrics,
@@ -294,6 +295,8 @@ pub(super) struct ParquetMorselizer {
     /// How row groups are assigned to the byte ranges of a split file. Sourced
     /// from `datafusion.execution.parquet.row_group_range_assignment`.
     pub row_group_range_assignment: RowGroupRangeAssignment,
+    /// See [`ParquetSource::with_read_ahead_bytes`](crate::source::ParquetSource::with_read_ahead_bytes).
+    pub read_ahead_bytes: Option<u64>,
     /// Whether to read row groups in reverse order
     pub reverse_row_groups: bool,
     /// Optional sort order used to reorder row groups by their min/max statistics.
@@ -491,6 +494,7 @@ struct PreparedParquetOpen {
     max_in_list_size: usize,
     enable_rle_to_dictionary: bool,
     row_group_range_assignment: RowGroupRangeAssignment,
+    read_ahead_bytes: Option<u64>,
     reverse_row_groups: bool,
     sort_order_for_reorder: Option<LexOrdering>,
     preserve_order: bool,
@@ -1013,6 +1017,7 @@ impl ParquetMorselizer {
             max_in_list_size: self.max_in_list_size,
             enable_rle_to_dictionary: self.enable_rle_to_dictionary,
             row_group_range_assignment: self.row_group_range_assignment,
+            read_ahead_bytes: self.read_ahead_bytes,
             reverse_row_groups: self.reverse_row_groups,
             sort_order_for_reorder: self.sort_order_for_reorder.clone(),
             preserve_order: self.preserve_order,
@@ -1909,6 +1914,11 @@ impl RowGroupsPrunedParquetOpen {
             row_filter_context,
             filter_installed,
             row_filter_skipped_fully_matched,
+            read_ahead: ReadAhead::for_file(
+                prepared.read_ahead_bytes,
+                prepared.limit,
+                prepared.predicate.as_ref(),
+            ),
             byte_progress,
         }
         .into_stream();
@@ -2653,6 +2663,7 @@ mod test {
                 max_in_list_size: self.max_in_list_size,
                 enable_rle_to_dictionary: self.enable_rle_to_dictionary,
                 row_group_range_assignment: self.row_group_range_assignment,
+                read_ahead_bytes: None,
                 reverse_row_groups: self.reverse_row_groups,
                 sort_order_for_reorder: None,
                 virtual_state,
