@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 mod kernels;
+mod regex_pattern;
 
 use crate::PhysicalExpr;
 use crate::expressions::SqlSimilarToPattern;
@@ -41,9 +42,10 @@ use kernels::{
     bitwise_shift_right_dyn_scalar, bitwise_xor_dyn, bitwise_xor_dyn_scalar,
     regex_match_dyn, regex_match_dyn_scalar,
 };
+use regex_pattern::{RegexPattern, literal_pattern};
 
 /// Binary expression
-#[derive(Clone, Eq)]
+#[derive(Clone)]
 pub struct BinaryExpr {
     left: Arc<dyn PhysicalExpr>,
     op: Operator,
@@ -54,6 +56,9 @@ pub struct BinaryExpr {
     /// for `AND` / `OR` so it is not walked for every batch. `None` for other
     /// operators.
     children_volatility: Option<ChildrenVolatility>,
+    /// The compiled pattern of a regex operator against a literal, kept from
+    /// batch to batch. `None` for other operators and patterns.
+    regex_pattern: Option<RegexPattern>,
 }
 
 /// Whether each child of a [`BinaryExpr`] (or anything under it) is volatile.
@@ -63,7 +68,8 @@ struct ChildrenVolatility {
     right: bool,
 }
 
-// `children_volatility` is derived from the children, so it is left out
+// `children_volatility` and `regex_pattern` are derived from the children, so
+// they are left out
 impl std::fmt::Debug for BinaryExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BinaryExpr")
@@ -84,6 +90,7 @@ impl PartialEq for BinaryExpr {
             && self.fail_on_overflow.eq(&other.fail_on_overflow)
     }
 }
+impl Eq for BinaryExpr {}
 impl Hash for BinaryExpr {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.left.hash(state);
@@ -105,12 +112,14 @@ impl BinaryExpr {
                 left: subtree_is_volatile(&left),
                 right: subtree_is_volatile(&right),
             });
+        let regex_pattern = RegexPattern::of(op, &right);
         Self {
             left,
             op,
             right,
             fail_on_overflow: false,
             children_volatility,
+            regex_pattern,
         }
     }
 
@@ -123,6 +132,7 @@ impl BinaryExpr {
             fail_on_overflow,
             // Same children, so the volatility is unchanged
             children_volatility: self.children_volatility,
+            regex_pattern: self.regex_pattern,
         }
     }
 
@@ -712,10 +722,15 @@ impl PhysicalExpr for BinaryExpr {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(Arc::new(
+        let mut expr =
             BinaryExpr::new(Arc::clone(&children[0]), self.op, Arc::clone(&children[1]))
-                .with_fail_on_overflow(self.fail_on_overflow),
-        ))
+                .with_fail_on_overflow(self.fail_on_overflow);
+        if expr.regex_pattern.is_some()
+            && literal_pattern(&expr.right) == literal_pattern(&self.right)
+        {
+            expr.regex_pattern.clone_from(&self.regex_pattern);
+        }
+        Ok(Arc::new(expr))
     }
 
     fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
@@ -997,6 +1012,7 @@ impl PhysicalExpr for BinaryExpr {
             fail_on_overflow,
             // Derived from the children, not serialized
             children_volatility: _,
+            regex_pattern: _,
         } = self;
 
         // Linearize a nested binary expression tree with the same operator and
@@ -1147,11 +1163,17 @@ impl BinaryExpr {
         scalar: ScalarValue,
     ) -> Result<Option<Result<ArrayRef>>> {
         use Operator::*;
+        let regex_match = |not_match, ignore_case| {
+            // A pattern that is no literal may differ in the next batch, so it
+            // is compiled for this one only.
+            let pattern = self.regex_pattern.clone().unwrap_or_default();
+            regex_match_dyn_scalar(array, &scalar, &pattern, not_match, ignore_case)
+        };
         let scalar_result = match &self.op {
-            RegexMatch => regex_match_dyn_scalar(array, &scalar, false, false),
-            RegexIMatch => regex_match_dyn_scalar(array, &scalar, false, true),
-            RegexNotMatch => regex_match_dyn_scalar(array, &scalar, true, false),
-            RegexNotIMatch => regex_match_dyn_scalar(array, &scalar, true, true),
+            RegexMatch => regex_match(false, false),
+            RegexIMatch => regex_match(false, true),
+            RegexNotMatch => regex_match(true, false),
+            RegexNotIMatch => regex_match(true, true),
             BitwiseAnd => bitwise_and_dyn_scalar(array, scalar),
             BitwiseOr => bitwise_or_dyn_scalar(array, scalar),
             BitwiseXor => bitwise_xor_dyn_scalar(array, scalar),

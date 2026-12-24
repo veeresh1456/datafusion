@@ -65,6 +65,21 @@ parking_lot = { workspace = true }
 petgraph = "0.8.3"
 recursive = { workspace = true, optional = true }
 regex = { workspace = true }
+# Exactly the features that `regex` turns on by default: more of them, such as the
+# DFA ones, would change the engine that every `regex` of the build picks.
+regex-automata = { version = "0.4.16", default-features = false, features = [
+    "std",
+    "syntax",
+    "meta",
+    "unicode",
+    "perf-inline",
+    "perf-literal",
+    "nfa-pikevm",
+    "nfa-backtrack",
+    "dfa-onepass",
+    "hybrid",
+] }
+regex-syntax = "0.8.9"
 tokio = { workspace = true }
 half = { workspace = true }
 

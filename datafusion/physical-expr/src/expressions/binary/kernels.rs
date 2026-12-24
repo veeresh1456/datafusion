@@ -11,13 +11,15 @@ use arrow::compute::kernels::bitwise::{
     bitwise_xor, bitwise_xor_scalar,
 };
 use arrow::compute::kernels::boolean::not;
-use arrow::compute::kernels::comparison::{regexp_is_match, regexp_is_match_scalar};
+use arrow::compute::kernels::comparison::regexp_is_match;
 use arrow::datatypes::DataType;
 use datafusion_common::{Result, ScalarValue};
 use datafusion_common::{exec_err, internal_err, plan_err};
 use datafusion_physical_expr_common::regex::explain_regexp_kernel_error;
 
 use std::sync::Arc;
+
+use super::regex_pattern::RegexPattern;
 
 /// Downcasts $LEFT and $RIGHT to $ARRAY_TYPE and then calls $KERNEL($LEFT, $RIGHT)
 macro_rules! call_kernel {
@@ -226,7 +228,7 @@ pub(crate) fn regex_match_dyn(
 
 /// Invoke a compute kernel on a data array and a scalar value with flag
 macro_rules! regexp_is_match_flag_scalar {
-    ($LEFT:expr, $RIGHT:expr, $ARRAYTYPE:ident, $NOT:expr, $FLAG:expr) => {{
+    ($LEFT:expr, $RIGHT:expr, $PATTERN:expr, $ARRAYTYPE:ident, $NOT:expr, $FLAG:expr) => {{
         let Some(ll) = $LEFT.as_any().downcast_ref::<$ARRAYTYPE>() else {
             return Some(exec_err!(
                 "failed to downcast array to {} for operation 'regex_match_dyn_scalar'",
@@ -235,8 +237,7 @@ macro_rules! regexp_is_match_flag_scalar {
         };
 
         if let Some(Some(string_value)) = $RIGHT.try_as_str() {
-            let flag = $FLAG.then_some("i");
-            match regexp_is_match_scalar(ll, &string_value, flag) {
+            match $PATTERN.matches(ll, string_value, $FLAG) {
                 Ok(mut array) => {
                     if $NOT {
                         array = not(&array).unwrap();
@@ -248,11 +249,11 @@ macro_rules! regexp_is_match_flag_scalar {
                     // value, so that the failure is explained the same way as
                     // on the paths that pass arrays.
                     let patterns = StringArray::from(vec![string_value]);
-                    let flags = flag.map(|flag| StringArray::from(vec![flag]));
+                    let flags = $FLAG.then(|| StringArray::from(vec!["i"]));
                     Err(explain_regexp_kernel_error(
                         operator_name($NOT, $FLAG),
                         error,
-                        // The kernel compiles the one pattern up front,
+                        // The one pattern is compiled up front,
                         // whatever the values are.
                         None,
                         &patterns,
@@ -272,27 +273,49 @@ macro_rules! regexp_is_match_flag_scalar {
 pub(crate) fn regex_match_dyn_scalar(
     left: &dyn Array,
     right: &ScalarValue,
+    pattern: &RegexPattern,
     not_match: bool,
     flag: bool,
 ) -> Option<Result<ArrayRef>> {
     let result: Result<ArrayRef> = match left.data_type() {
         DataType::Utf8 => {
-            regexp_is_match_flag_scalar!(left, right, StringArray, not_match, flag)
+            regexp_is_match_flag_scalar!(
+                left,
+                right,
+                pattern,
+                StringArray,
+                not_match,
+                flag
+            )
         }
         DataType::Utf8View => {
-            regexp_is_match_flag_scalar!(left, right, StringViewArray, not_match, flag)
+            regexp_is_match_flag_scalar!(
+                left,
+                right,
+                pattern,
+                StringViewArray,
+                not_match,
+                flag
+            )
         }
         DataType::LargeUtf8 => {
-            regexp_is_match_flag_scalar!(left, right, LargeStringArray, not_match, flag)
+            regexp_is_match_flag_scalar!(
+                left,
+                right,
+                pattern,
+                LargeStringArray,
+                not_match,
+                flag
+            )
         }
         DataType::Dictionary(_, _) => {
             let dictionary = left.as_any_dictionary();
             let values = dictionary.values();
 
             match values.data_type() {
-                DataType::Utf8 => regexp_is_match_flag_scalar!(values, right, StringArray, not_match, flag),
-                DataType::Utf8View => regexp_is_match_flag_scalar!(values, right, StringViewArray, not_match, flag),
-                DataType::LargeUtf8 => regexp_is_match_flag_scalar!(values, right, LargeStringArray, not_match, flag),
+                DataType::Utf8 => regexp_is_match_flag_scalar!(values, right, pattern, StringArray, not_match, flag),
+                DataType::Utf8View => regexp_is_match_flag_scalar!(values, right, pattern, StringViewArray, not_match, flag),
+                DataType::LargeUtf8 => regexp_is_match_flag_scalar!(values, right, pattern, LargeStringArray, not_match, flag),
                 other => internal_err!(
                     "Data type {} not supported as a dictionary value type for operation 'regex_match_dyn_scalar' on string array",
                     other
