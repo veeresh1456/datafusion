@@ -90,13 +90,13 @@ fn compile(
     // the time to list its phrases is spent.
     let regex = build(config.clone())?;
     Ok(match phrase_prefilter(&hir) {
-        Some(prefilter) => build(config.prefilter(Some(prefilter)))?,
+        Some(prefilter) => build(config.prefilter(Some(prefilter))).unwrap_or(regex),
         None => regex,
     })
 }
 
-/// A search for the phrases of a long list, where the regex library makes none
-/// of its own because they are too many.
+/// A search for the phrases of a list that is too long for the regex library's
+/// own: past its limit it searches for beginnings of a few bytes, or for none.
 ///
 /// The regex engine still decides every match, so all that has to hold is that
 /// each match starts with one of the phrases. The extractor guarantees it, or
@@ -110,12 +110,14 @@ fn phrase_prefilter(hir: &Hir) -> Option<Prefilter> {
     if phrases >= LIBRARY_SEARCHES_PHRASES && properties.is_alternation_literal() {
         return None;
     }
-    let mut by_library = Extractor::new().extract(hir);
-    by_library.optimize_for_prefix_by_preference();
-    if by_library.is_finite() {
+    let found = Extractor::new().limit_total(phrases).extract(hir);
+    // The library searches for a common beginning by SIMD.
+    if found
+        .longest_common_prefix()
+        .is_some_and(|prefix| prefix.len() >= 4)
+    {
         return None;
     }
-    let found = Extractor::new().limit_total(phrases).extract(hir);
     let literals = found.literals()?;
     // Shorter ones are found nearly everywhere and save nothing.
     if literals.iter().any(|literal| literal.len() < 3) {
@@ -162,6 +164,12 @@ mod tests {
     /// phrase search, and a few others.
     fn patterns(rng: &mut StdRng, phrases: &[String], long: &str) -> Vec<String> {
         let list = phrases.join("|");
+        // Sorted, with few beginnings, and with a common one
+        let mut sorted = phrases
+            .iter()
+            .map(|p| format!("{}ж{p}", p.chars().next().unwrap()))
+            .collect::<Vec<_>>();
+        sorted.sort();
         let nested = phrases
             .iter()
             .map(|p| format!("{p}(?:{}|[0-9]+)?", word(rng, 2)))
@@ -169,6 +177,9 @@ mod tests {
             .join("|");
         vec![
             list.clone(),
+            sorted.join("|"),
+            format!(r"{}|\b(sam{})", sorted.join("|"), phrases.join("|sam")),
+            format!("samwise({list})?"),
             format!(r"\b({list})\b"),
             format!("^({list})"),
             format!("({list})$"),
