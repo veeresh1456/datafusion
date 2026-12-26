@@ -2,16 +2,33 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, FieldRef};
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
-use datafusion_common::{DFSchema, Diagnostic, Result, not_impl_err, plan_err};
+use datafusion_common::{
+    DFSchema, DataFusionError, Diagnostic, Result, SchemaError, not_impl_err, plan_err,
+};
 use datafusion_expr::{
     Expr, ExprSchemable, Operator,
     binary::BinaryTypeCoercer,
     type_coercion::{is_interval, is_signed_numeric, is_timestamp},
 };
 use sqlparser::ast::{Expr as SQLExpr, UnaryOperator, Value, ValueWithSpan};
+
+/// `None` if a name in `operand` is two columns' of `schema`. A key of `JOIN .. USING`
+/// is so until its table is found, after which the coercion of types checks it; any
+/// other such name is refused then.
+fn operand_field(operand: &Expr, schema: &DFSchema) -> Result<Option<FieldRef>> {
+    match operand.to_field(schema) {
+        Ok((_, field)) => Ok(Some(field)),
+        Err(DataFusionError::SchemaError(error, _))
+            if matches!(*error, SchemaError::AmbiguousReference { .. }) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
 
 impl<S: ContextProvider> SqlToRel<'_, S> {
     pub(crate) fn parse_sql_unary_op(
@@ -25,7 +42,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             UnaryOperator::Not => {
                 let operand =
                     self.sql_expr_to_logical_expr(expr, schema, planner_context)?;
-                let field = operand.to_field(schema)?.1;
+                let Some(field) = operand_field(&operand, schema)? else {
+                    return Ok(Expr::Not(Box::new(operand)));
+                };
                 let data_type = field.data_type();
                 let bool_coercible = BinaryTypeCoercer::new(
                     data_type,
@@ -56,7 +75,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             UnaryOperator::Plus => {
                 let operand =
                     self.sql_expr_to_logical_expr(expr, schema, planner_context)?;
-                let field = operand.to_field(schema)?.1;
+                let Some(field) = operand_field(&operand, schema)? else {
+                    return Ok(operand);
+                };
                 let data_type = field.data_type();
                 if data_type.is_numeric()
                     || is_interval(data_type)
@@ -93,7 +114,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     _ => {
                         let operand =
                             self.sql_expr_to_logical_expr(expr, schema, planner_context)?;
-                        let field = operand.to_field(schema)?.1;
+                        let Some(field) = operand_field(&operand, schema)? else {
+                            return Ok(Expr::Negative(Box::new(operand)));
+                        };
                         let data_type = field.data_type();
                         if data_type.is_null()
                             || is_signed_numeric(data_type)

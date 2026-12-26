@@ -906,6 +906,8 @@ fn select_repeated_name_used() {
         "SELECT v FROM (SELECT age, id FROM person) q(v, v)",
         "SELECT age AS v, id AS v FROM person UNION ALL SELECT id, id FROM person ORDER BY v",
         "SELECT CAST(p.id AS TEXT) AS id, q.id FROM person p, person q ORDER BY id + 0",
+        "SELECT -id FROM person p, person q",
+        "SELECT 1 FROM person p, person q WHERE -id > 0",
     ] {
         let err = logical_plan(sql).expect_err(sql).strip_backtrace();
         assert!(
@@ -930,6 +932,10 @@ fn select_repeated_name_used() {
         "SELECT CAST(age AS DOUBLE) AS age, age FROM person ORDER BY CAST(age AS DOUBLE)",
         "SELECT CAST(id AS TEXT) AS id, id FROM person JOIN (SELECT id FROM person) q \
          USING (id) ORDER BY id + 0",
+        "SELECT -id AS id FROM person JOIN (SELECT id FROM person) AS b USING (id) \
+         ORDER BY id + 0",
+        "SELECT -id AS id FROM person JOIN (SELECT id FROM person) AS b USING (id) \
+         GROUP BY id HAVING -id < 0",
     ] {
         logical_plan(sql).expect(sql);
     }
