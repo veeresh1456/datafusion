@@ -33,7 +33,7 @@
 //!   it holds, or a sort that emits what it has in memory. They take a unit of the budget for about
 //!   each batch of rows they work on. One join does not yet: a correlated `NOT IN` pairs a probe batch
 //!   with all rows of its scope whose value is NULL, or for a NULL probe value with all of its scope,
-//!   in one go.
+//!   in one go. A sort-merge outer join filters the pairs of one row in one go, as many as its key has.
 //!
 //! ## Adding yield points
 //!
