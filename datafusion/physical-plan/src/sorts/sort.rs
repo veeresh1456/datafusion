@@ -76,6 +76,7 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use log::{debug, trace};
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::Semaphore;
+use tokio::task::coop::consume_budget;
 
 #[cfg(test)]
 mod spill_tests;
@@ -477,7 +478,12 @@ impl ExternalSorter {
         // Compact the batches that pin mostly dead bytes, as the spill path
         // does before it charges a batch.
         let schema = stream.schema();
-        let stream = stream.map(|batch| gc_sparse_view_arrays(&batch?));
+        // An in-memory merge polls nothing that would let other tasks run, and the
+        // consumer may ask for all of its batches in one go.
+        let stream = stream.then(|batch| async move {
+            consume_budget().await;
+            gc_sparse_view_arrays(&batch?)
+        });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 
@@ -682,6 +688,7 @@ impl ExternalSorter {
         let mut globally_sorted_batches: Vec<RecordBatch> = vec![];
 
         while let Some(batch) = sorted_stream.next().await {
+            consume_budget().await;
             // A merged batch's view columns point into the whole buffers of
             // every run it took rows from, which the merge still holds and has
             // reserved. Compact them before charging: the spill writer
