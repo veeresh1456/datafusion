@@ -427,7 +427,9 @@ impl Stream for SpillReaderStream {
                 continue;
             }
 
-            // Finally fetch another chunk
+            // Finally fetch another chunk, the used one let go first: it may be as large
+            // as what the backend fetches at once
+            this.current_buffer = Buffer::default();
             match futures::ready!(this.byte_stream.as_mut().poll_next(cx)) {
                 Some(Ok(chunk)) => {
                     this.current_buffer = Buffer::from(chunk);
