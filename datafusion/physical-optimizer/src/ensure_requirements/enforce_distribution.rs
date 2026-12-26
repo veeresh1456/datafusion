@@ -327,8 +327,8 @@ pub fn reorder_aggregate_keys(
     {
         let group_exprs = agg_exec.group_expr().expr();
         let new_group_exprs = positions
-            .into_iter()
-            .map(|idx| group_exprs[idx].clone())
+            .iter()
+            .map(|idx| group_exprs[*idx].clone())
             .collect();
         let partial_agg = Arc::new(AggregateExec::try_new(
             AggregateMode::Partial,
@@ -368,17 +368,17 @@ pub fn reorder_aggregate_keys(
 
         // Need to create a new projection to change the expr ordering back
         let agg_schema = new_final_agg.schema();
+        // By position: two group keys may have the same name (`o.id`, `p.id`).
+        let mut restored = positions.into_iter().enumerate().collect::<Vec<_>>();
+        restored.sort_unstable_by_key(|(_, old)| *old);
         let mut proj_exprs = output_columns
             .iter()
-            .map(|col| {
-                let name = col.name();
-                let index = agg_schema.index_of(name)?;
-                Ok(ProjectionExpr {
-                    expr: Arc::new(Column::new(name, index)) as _,
-                    alias: name.to_owned(),
-                })
+            .zip(restored)
+            .map(|(col, (index, _))| ProjectionExpr {
+                expr: Arc::new(Column::new(col.name(), index)) as _,
+                alias: col.name().to_owned(),
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         let agg_fields = agg_schema.fields();
         for (idx, field) in agg_fields.iter().enumerate().skip(output_columns.len()) {
             let name = field.name();
