@@ -216,27 +216,34 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                join_using(left, right, join_type, keys, planner_context)
+                check_keys_written_once(&left, &right, &keys)?;
+                LogicalPlanBuilder::from(left)
+                    .join_using(right, join_type, keys)?
+                    .build()
             }
             JoinConstraint::Natural => {
-                let left_cols: HashSet<&str> = left
+                let right_cols: HashSet<&str> = right
                     .schema()
                     .fields()
                     .iter()
                     .map(|f| written_name(f))
                     .collect();
-                let keys: Vec<Column> = right
+                // In the left side's order, which `*` has them in
+                let keys: Vec<Column> = left
                     .schema()
                     .fields()
                     .iter()
                     .map(|f| written_name(f))
-                    .filter(|f| left_cols.contains(f))
+                    .filter(|f| right_cols.contains(f))
                     .map(Column::from_name)
                     .collect();
+                check_keys_written_once(&left, &right, &keys)?;
                 if keys.is_empty() {
                     self.parse_cross_join(left, right)
                 } else {
-                    join_using(left, right, join_type, keys, planner_context)
+                    LogicalPlanBuilder::from(left)
+                        .join_using(right, join_type, keys)?
+                        .build()
                 }
             }
             JoinConstraint::None => LogicalPlanBuilder::from(left)
@@ -244,26 +251,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 .build(),
         }
     }
-}
-
-fn join_using(
-    left: LogicalPlan,
-    right: LogicalPlan,
-    join_type: JoinType,
-    keys: Vec<Column>,
-    planner_context: &mut PlannerContext,
-) -> Result<LogicalPlan> {
-    check_keys_written_once(&left, &right, &keys)?;
-    let plan = LogicalPlanBuilder::from(left)
-        .join_using(right, join_type, keys.clone())?
-        .build()?;
-    if matches!(join_type, JoinType::Right | JoinType::Full) {
-        planner_context.add_right_or_full_keys(
-            keys.iter()
-                .flat_map(|key| plan.schema().columns_with_unqualified_name(&key.name)),
-        );
-    }
-    Ok(plan)
 }
 
 /// Errors if a `USING` or `NATURAL` join's key is the name of two columns of one side.

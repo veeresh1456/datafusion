@@ -14,6 +14,7 @@ use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::planner::{
     PlannedRelation, RelationPlannerContext, RelationPlanning,
 };
+use datafusion_expr::utils::expand_wildcard;
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, expr::Unnest};
 use datafusion_expr::{Subquery, SubqueryAlias};
 use sqlparser::ast::{FunctionArg, FunctionArgExpr, Spanned, TableFactor};
@@ -218,10 +219,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             TableFactor::NestedJoin {
                 table_with_joins,
                 alias,
-            } => (
-                self.plan_table_with_joins(*table_with_joins, planner_context)?,
-                alias,
-            ),
+            } => {
+                let mut plan =
+                    self.plan_table_with_joins(*table_with_joins, planner_context)?;
+                // The columns that an alias names are those of `*`
+                if alias.is_some() && !plan.schema().merged_keys().is_empty() {
+                    let columns = expand_wildcard(plan.schema(), None)?;
+                    plan = LogicalPlanBuilder::from(plan)
+                        .project_select_list(columns, None)?
+                        .build()?;
+                }
+                (plan, alias)
+            }
             TableFactor::UNNEST {
                 alias,
                 array_exprs,

@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`SqlToRel`]: SQL Query Planner (produces [`LogicalPlan`] from SQL AST)
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::vec;
@@ -264,9 +264,6 @@ pub struct PlannerContext {
     set_expr_left_schema: Option<DFSchemaRef>,
     /// The parameters of all lambdas seen so far
     lambda_parameters: HashMap<String, FieldRef>,
-    /// Both sides' keys of each `RIGHT` or `FULL JOIN .. USING` seen so far. Without its
-    /// table such a key is the left side's, which is NULL for a row of the right side only.
-    right_or_full_keys: HashSet<Column>,
 }
 
 impl Default for PlannerContext {
@@ -286,7 +283,6 @@ impl PlannerContext {
             create_table_schema: None,
             set_expr_left_schema: None,
             lambda_parameters: HashMap::new(),
-            right_or_full_keys: HashSet::new(),
         }
     }
 
@@ -370,17 +366,6 @@ impl PlannerContext {
             None => self.outer_from_schema = Some(Arc::clone(schema)),
         }
         Ok(())
-    }
-
-    pub(crate) fn add_right_or_full_keys(
-        &mut self,
-        keys: impl IntoIterator<Item = Column>,
-    ) {
-        self.right_or_full_keys.extend(keys);
-    }
-
-    pub(crate) fn is_right_or_full_key(&self, column: &Column) -> bool {
-        self.right_or_full_keys.contains(column)
     }
 
     /// Return the types of parameters (`$1`, `$2`, etc) if known

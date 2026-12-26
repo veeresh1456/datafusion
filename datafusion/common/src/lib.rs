@@ -57,7 +57,7 @@ pub mod utils;
 pub use arrow;
 pub use column::Column;
 pub use dfschema::{
-    DFSchema, DFSchemaRef, ExprSchema, SchemaExt, ToDFSchema, qualified_name,
+    DFSchema, DFSchemaRef, ExprSchema, MergedKey, SchemaExt, ToDFSchema, qualified_name,
 };
 pub use diagnostic::Diagnostic;
 pub use display::human_readable::{

@@ -10,6 +10,7 @@ use datafusion_common::{
 };
 use datafusion_expr::expr::LambdaVariable;
 use datafusion_expr::planner::PlannerResult;
+use datafusion_expr::utils::merged_key_expr;
 use datafusion_expr::{Case, Expr};
 use sqlparser::ast::{CaseWhen, Expr as SQLExpr, Ident};
 use std::sync::Arc;
@@ -62,6 +63,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
             // Check for qualified field with unqualified name
             schema.check_written_once(None, &normalize_ident)?;
+            if let Some(key) = schema.merged_key(&normalize_ident) {
+                return merged_key_expr(key, |c| Ok(Expr::Column(c.clone())));
+            }
             if let Ok((qualifier, _)) =
                 schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
             {
@@ -77,30 +81,29 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 return Ok(Expr::Column(column));
             }
 
-            // A name that two columns have here is still this query's: a key of
-            // `JOIN .. USING` gets its table later, any other is refused then.
-            let here = schema.columns_with_unqualified_name(&normalize_ident);
-            // Else it is the nearest outer query's that has it
+            // The nearest outer query that has the name, but not if two columns have it
+            // here: it is ambiguous then.
             let outer = planner_context.outer_schemas_iter().find(|outer| {
                 outer.has_column_with_unqualified_name(&normalize_ident)
                     || outer.check_written_once(None, &normalize_ident).is_err()
             });
-            if let Some(outer) = outer {
-                if here.is_empty() {
-                    outer.check_written_once(None, &normalize_ident)?;
-                    let (qualifier, field) =
-                        outer.qualified_field_with_unqualified_name(&normalize_ident)?;
-                    return Ok(Expr::OuterReferenceColumn(
+            if let Some(outer) = outer
+                && !schema.has_column_with_unqualified_name(&normalize_ident)
+            {
+                outer.check_written_once(None, &normalize_ident)?;
+                let outer_column = |column: &Column| -> Result<Expr> {
+                    let (_, field) = outer.qualified_field_from_column(column)?;
+                    Ok(Expr::OuterReferenceColumn(
                         Arc::clone(field),
-                        Column::from((qualifier, field)),
-                    ));
+                        column.clone(),
+                    ))
+                };
+                if let Some(key) = outer.merged_key(&normalize_ident) {
+                    return merged_key_expr(key, outer_column);
                 }
-                if here.iter().any(|c| planner_context.is_right_or_full_key(c)) {
-                    return not_impl_err!(
-                        "In a subquery, the key {normalize_ident} of a RIGHT or FULL JOIN .. USING \
-                         without its table, such as coalesce(a.{normalize_ident}, b.{normalize_ident})"
-                    );
-                }
+                let found =
+                    outer.qualified_field_with_unqualified_name(&normalize_ident)?;
+                return outer_column(&Column::from(found));
             }
 
             // Default case

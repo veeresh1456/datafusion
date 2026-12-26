@@ -86,9 +86,9 @@ fn output_schema(projected: &LogicalPlan, input: &LogicalPlan) -> Result<DFSchem
                     })
             };
             let is_input = || {
-                let column = Expr::Column(Column::new_unqualified(name));
-                input.schema().has_column_with_unqualified_name(name)
-                    && normalize_col(column, input).is_ok()
+                let input = input.schema();
+                input.merged_key(name).is_some()
+                    || input.qualified_field_with_unqualified_name(name).is_ok()
             };
             let is_found = name != field.name()
                 && matches!(expr, Expr::Alias(_))
@@ -105,9 +105,8 @@ fn output_schema(projected: &LogicalPlan, input: &LogicalPlan) -> Result<DFSchem
 }
 
 /// Finds the table of each column that has none in `expr`, an expression in `HAVING`,
-/// `ORDER BY` and the like: in `input` first, then among the outputs. A key of
-/// `JOIN .. USING` has none, as both sides have it. A name that is two columns' of
-/// `input` is left to the outputs.
+/// `ORDER BY` and the like: in `input` first, then among the outputs. A name that is two
+/// columns' of `input` is left to the outputs.
 fn normalize_input_first(
     expr: Expr,
     input: &LogicalPlan,
@@ -1174,11 +1173,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     window_span,
                 )?;
 
-                // A key of a RIGHT or FULL JOIN stays ambiguous without its table
-                let mut using_columns = plan.using_columns()?;
-                using_columns.retain(|keys| {
-                    !keys.iter().any(|c| planner_context.is_right_or_full_key(c))
-                });
                 let mut schema_stack: Vec<Vec<&DFSchema>> =
                     vec![vec![plan.schema()], fallback_schemas];
                 for sc in planner_context.outer_schemas_iter() {
@@ -1192,7 +1186,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         .map(|sc| sc.as_slice())
                         .collect::<Vec<&[&DFSchema]>>()
                         .as_slice(),
-                    &using_columns,
+                    &[],
                 )?;
 
                 Ok(LogicalPlan::Filter(Filter::try_new(
@@ -1270,12 +1264,24 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     ) -> Result<SelectExpr> {
         match sql {
             SelectItem::UnnamedExpr(expr) => {
+                let name = match &expr {
+                    SQLExpr::Identifier(ident) => Some(ident.clone()),
+                    _ => None,
+                };
                 let expr = self.sql_to_expr(expr, plan.schema(), planner_context)?;
                 let col = normalize_col_with_schemas_and_ambiguity_check(
                     expr,
                     &[&[plan.schema()]],
-                    &plan.using_columns()?,
+                    &[],
                 )?;
+                // The key of a FULL JOIN .. USING is of both sides, and called by its name
+                let is_full_key = matches!(col, Expr::Case(_));
+                let col = match name {
+                    Some(name) if is_full_key => {
+                        col.alias(self.ident_normalizer.normalize(name))
+                    }
+                    _ => col,
+                };
 
                 Ok(SelectExpr::Expression(col))
             }
@@ -1285,7 +1291,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let col = normalize_col_with_schemas_and_ambiguity_check(
                     select_expr,
                     &[&[plan.schema()]],
-                    &plan.using_columns()?,
+                    &[],
                 )?;
                 let name = self.ident_normalizer.normalize(alias);
                 // avoiding adding an alias if the column name is the same.

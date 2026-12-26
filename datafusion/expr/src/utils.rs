@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use crate::expr::{Alias, Sort, WildcardOptions, WindowFunctionParams};
+use crate::expr::{Alias, Case, Sort, WildcardOptions, WindowFunctionParams};
 use crate::expr_rewriter::strip_outer_reference;
 use crate::{
     BinaryExpr, Expr, ExprSchemable, Filter, GroupingSet, LogicalPlan, Operator, and,
@@ -21,8 +21,8 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::utils::get_at_indices;
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, DataFusionError, Diagnostic, HashMap, Result, Span,
-    TableReference, internal_err, plan_datafusion_err, plan_err,
+    Column, DFSchema, DFSchemaRef, DataFusionError, Diagnostic, HashMap, MergedKey,
+    Result, Span, TableReference, internal_err, plan_datafusion_err, plan_err,
 };
 
 #[cfg(not(feature = "sql"))]
@@ -391,62 +391,63 @@ fn get_exprs_except_skipped(
     }
 }
 
-/// When a JOIN has a USING clause, the join columns appear in the output
-/// schema once per side (for inner/outer joins) or once total (for semi/anti
-/// joins). An unqualified wildcard should include each USING column only once.
-/// This function returns the duplicate columns that should be excluded.
-fn exclude_using_columns(plan: &LogicalPlan) -> Result<HashSet<Column>> {
-    let output_columns: HashSet<_> = plan.schema().columns().iter().cloned().collect();
-    let mut excluded = HashSet::new();
-    for cols in plan.using_columns()? {
-        // `using_columns()` returns join columns from both sides regardless of
-        // the join type. For semi/anti joins, only one side's columns appear in
-        // the output schema. Filter to output columns so that columns from the
-        // non-output side don't participate in the deduplication process below
-        // and displace real output columns.
-        let mut cols: Vec<_> = cols
-            .into_iter()
-            .filter(|c| output_columns.contains(c))
-            .collect();
-
-        // Sort so we keep the same qualified column, regardless of HashSet
-        // iteration order.
-        cols.sort();
-
-        // Keep only one column per name from the columns set, adding any
-        // duplicates to the excluded set.
-        let mut seen_names = HashSet::new();
-        for col in cols {
-            if seen_names.contains(col.name.as_str()) {
-                excluded.insert(col); // exclude columns with already seen name
-            } else {
-                seen_names.insert(col.name.clone()); // mark column name as seen
-            }
-        }
+/// The value of a key of `JOIN .. USING`, whose sides' columns `column` gives.
+pub fn merged_key_expr(
+    key: &MergedKey,
+    column: impl Fn(&Column) -> Result<Expr>,
+) -> Result<Expr> {
+    let mut values = key.values.iter().map(column).collect::<Result<Vec<_>>>()?;
+    let Some(last) = values.pop() else {
+        return internal_err!("The key {} has no column", key.name);
+    };
+    if values.is_empty() {
+        return Ok(last);
     }
-    Ok(excluded)
+    // What `coalesce` is simplified to
+    let when_then = values
+        .into_iter()
+        .map(|value| (Box::new(value.clone().is_not_null()), Box::new(value)))
+        .collect();
+    Ok(Expr::Case(Case::new(None, when_then, Some(Box::new(last)))))
 }
 
-/// Resolves an `Expr::Wildcard` to a collection of `Expr::Column`'s.
+/// Resolves an `Expr::Wildcard` to the columns of `schema`. A join's `USING` keys are one
+/// column each, before its others.
 pub fn expand_wildcard(
     schema: &DFSchema,
-    plan: &LogicalPlan,
     wildcard_options: Option<&WildcardOptions>,
 ) -> Result<Vec<Expr>> {
-    let mut columns_to_skip = exclude_using_columns(plan)?;
-    let excluded_columns = if let Some(WildcardOptions {
+    let mut columns_to_skip = HashSet::new();
+    if let Some(WildcardOptions {
         exclude: opt_exclude,
         except: opt_except,
         ..
     }) = wildcard_options
     {
-        get_excluded_columns(opt_exclude.as_ref(), opt_except.as_ref(), schema, None)?
-    } else {
-        vec![]
-    };
-    // Add each excluded `Column` to columns_to_skip
-    columns_to_skip.extend(excluded_columns);
-    Ok(get_exprs_except_skipped(schema, &columns_to_skip))
+        columns_to_skip.extend(get_excluded_columns(
+            opt_exclude.as_ref(),
+            opt_except.as_ref(),
+            schema,
+            None,
+        )?);
+    }
+    let keys = schema.merged_keys();
+    columns_to_skip.extend(keys.iter().flat_map(|key| key.columns.iter().cloned()));
+
+    let mut exprs = Vec::with_capacity(schema.fields().len());
+    for (index, column) in schema.columns().into_iter().enumerate() {
+        for key in keys.iter().filter(|key| key.start == index) {
+            let value = merged_key_expr(key, |c| Ok(Expr::Column(c.clone())))?;
+            exprs.push(match value {
+                Expr::Column(_) => value,
+                _ => value.alias(&key.name),
+            });
+        }
+        if !columns_to_skip.contains(&column) {
+            exprs.push(Expr::Column(column));
+        }
+    }
+    Ok(exprs)
 }
 
 /// Resolves an `Expr::Wildcard` to a collection of qualified `Expr::Column`'s.

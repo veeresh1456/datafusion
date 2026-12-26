@@ -27,7 +27,7 @@ use crate::select_expr::SelectExpr;
 use crate::utils::{
     Columnizer, can_hash, check_all_columns_from_schema, compare_sort_expr, conjunction,
     expand_qualified_wildcard, expand_wildcard, expr_to_columns,
-    find_valid_equijoin_key_pair, group_window_expr_by_sort_keys,
+    find_valid_equijoin_key_pair, group_window_expr_by_sort_keys, merged_key_expr,
     passthrough_field_index, split_conjunction_owned,
 };
 use crate::{
@@ -1267,19 +1267,29 @@ impl LogicalPlanBuilder {
         match_condition: Expr,
     ) -> Result<Self> {
         let on = using_keys
-            .into_iter()
+            .iter()
             .map(|key| {
-                let left = Self::normalize(&self.plan, key.clone())?;
-                let right = Self::normalize(&right, key)?;
-                Ok((Expr::Column(left), Expr::Column(right)))
+                Ok((
+                    Self::using_key(&self.plan, key)?,
+                    Self::using_key(&right, key)?,
+                ))
             })
             .collect::<Result<_>>()?;
-        self.asof_join_with_constraint(
+        let mut join = self.asof_join_with_constraint(
             right,
             on,
             AsOfMatch::try_from(match_condition)?,
             JoinConstraint::Using,
-        )
+        )?;
+        if let LogicalPlan::AsOfJoin(join) = Arc::make_mut(&mut join.plan) {
+            join.schema = Arc::new(join.schema.as_ref().clone().with_using_keys(
+                join.left.schema(),
+                join.right.schema(),
+                JoinType::Left,
+                &names_of(&using_keys),
+            ));
+        }
+        Ok(join)
     }
 
     fn asof_join_with_constraint(
@@ -1324,6 +1334,16 @@ impl LogicalPlanBuilder {
             match_condition,
             join_constraint,
         )?)))
+    }
+
+    /// The value in `plan` of a key of `USING`, which an earlier join may have merged.
+    fn using_key(plan: &LogicalPlan, key: &Column) -> Result<Expr> {
+        match plan.schema().merged_key(&key.name) {
+            Some(merged) if key.relation.is_none() => {
+                merged_key_expr(merged, |c| Ok(Expr::Column(c.clone())))
+            }
+            _ => Self::normalize(plan, key.clone()).map(Expr::Column),
+        }
     }
 
     pub(crate) fn normalize(plan: &LogicalPlan, column: Column) -> Result<Column> {
@@ -1489,22 +1509,30 @@ impl LogicalPlanBuilder {
         self,
         right: LogicalPlan,
         join_type: JoinType,
-        using_keys: Vec<Column>,
+        mut using_keys: Vec<Column>,
     ) -> Result<Self> {
-        let left_keys: Vec<Column> = using_keys
-            .clone()
-            .into_iter()
-            .map(|c| Self::normalize(&self.plan, c))
+        let mut seen = HashSet::new();
+        using_keys.retain(|key| seen.insert(key.clone()));
+        let left_keys: Vec<Expr> = using_keys
+            .iter()
+            .map(|c| Self::using_key(&self.plan, c))
             .collect::<Result<_>>()?;
-        let right_keys: Vec<Column> = using_keys
-            .into_iter()
-            .map(|c| Self::normalize(&right, c))
+        let right_keys: Vec<Expr> = using_keys
+            .iter()
+            .map(|c| Self::using_key(&right, c))
             .collect::<Result<_>>()?;
 
         let on: Vec<(_, _)> = left_keys.into_iter().zip(right_keys).collect();
+        let mut constraint = JoinConstraint::Using;
         let mut join_on: Vec<(Expr, Expr)> = Vec::with_capacity(on.len());
         let mut filters: Option<Expr> = None;
         for (l, r) in &on {
+            let (Expr::Column(l), Expr::Column(r)) = (l, r) else {
+                // An earlier FULL JOIN's key. `Using` is for columns only.
+                join_on.push((l.clone(), r.clone()));
+                constraint = JoinConstraint::On;
+                continue;
+            };
             if self.plan.schema().has_column(l)
                 && right.schema().has_column(r)
                 && can_hash(
@@ -1546,16 +1574,22 @@ impl LogicalPlanBuilder {
                 internal_datafusion_err!("filters should not be None here")
             })?)
         } else {
-            let join = Join::try_new(
+            let mut join = Join::try_new(
                 self.plan,
                 Arc::new(right),
                 join_on,
                 filters,
                 join_type,
-                JoinConstraint::Using,
+                constraint,
                 NullEquality::NullEqualsNothing,
                 false, // null_aware
             )?;
+            join.schema = Arc::new(join.schema.as_ref().clone().with_using_keys(
+                join.left.schema(),
+                join.right.schema(),
+                join_type,
+                &names_of(&using_keys),
+            ));
 
             Ok(Self::new(LogicalPlan::Join(join)))
         }
@@ -1962,6 +1996,15 @@ fn mark_field(schema: &DFSchema) -> (Option<TableReference>, Arc<Field>) {
     )
 }
 
+/// The names of `USING` keys that are given without a table.
+fn names_of(using_keys: &[Column]) -> Vec<String> {
+    using_keys
+        .iter()
+        .filter(|key| key.relation.is_none())
+        .map(|key| key.name.clone())
+        .collect()
+}
+
 /// Creates a schema for a join operation.
 /// The fields from the left side are first
 pub fn build_join_schema(
@@ -2060,7 +2103,8 @@ pub fn build_join_schema(
     let mut metadata = schema1.metadata().clone();
     metadata.extend(schema2.metadata().clone());
 
-    let dfschema = DFSchema::new_with_metadata(qualified_fields, metadata)?;
+    let dfschema = DFSchema::new_with_metadata(qualified_fields, metadata)?
+        .with_merged_keys_of(left, right, *join_type);
     dfschema.with_functional_dependencies(func_dependencies)
 }
 
@@ -2308,7 +2352,7 @@ fn projection_exprs(
         match e.into() {
             SelectExpr::Wildcard(opt) => {
                 has_wildcard = true;
-                let expanded = expand_wildcard(plan.schema(), plan, Some(&opt))?;
+                let expanded = expand_wildcard(plan.schema(), Some(&opt))?;
                 apply_replace(expanded, opt.replace.as_ref())?
                     .into_iter()
                     .try_for_each(push_validated)?;

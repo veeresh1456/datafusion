@@ -996,13 +996,80 @@ fn subquery_name_is_its_own() {
         TableScan: person
     "
     );
-    // The left side's id is NULL for a row that only the right side has.
-    let err = logical_plan(
-        "SELECT id FROM person WHERE id IN \
-         (SELECT id FROM person p FULL JOIN person q USING (id))",
+    // Also the key of an outer query's join.
+    let plan = logical_plan(
+        "SELECT 1 FROM person p RIGHT JOIN person q USING (id) \
+         WHERE EXISTS (SELECT 1 FROM orders WHERE order_id = id)",
     )
-    .unwrap_err();
-    assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
+    .unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: Int64(1)
+      Filter: EXISTS (<subquery>)
+        Subquery:
+          Projection: Int64(1)
+            Filter: orders.order_id = outer_ref(q.id)
+              TableScan: orders
+        Right Join: Using p.id = q.id
+          SubqueryAlias: p
+            TableScan: person
+          SubqueryAlias: q
+            TableScan: person
+    "
+    );
+}
+
+/// A key of JOIN .. USING has the value of the side that has a row, also where a further
+/// join reads it.
+#[test]
+fn using_key_of_outer_joins() {
+    let plan = logical_plan(
+        "SELECT * FROM (SELECT age, id FROM person) a FULL JOIN (SELECT id FROM person) b \
+         USING (id) LEFT JOIN (SELECT id, state FROM person) c USING (id) WHERE id > 5",
+    )
+    .unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: CASE WHEN a.id IS NOT NULL THEN a.id ELSE b.id END AS id, a.age, c.state
+      Filter: CASE WHEN a.id IS NOT NULL THEN a.id ELSE b.id END > Int64(5)
+        Left Join: CASE WHEN a.id IS NOT NULL THEN a.id ELSE b.id END = c.id
+          Full Join: Using a.id = b.id
+            SubqueryAlias: a
+              Projection: person.age, person.id
+                TableScan: person
+            SubqueryAlias: b
+              Projection: person.id
+                TableScan: person
+          SubqueryAlias: c
+            Projection: person.id, person.state
+              TableScan: person
+    "
+    );
+    // An INNER or LEFT JOIN's is the left column, so that a filter reaches both sides.
+    let plan = logical_plan(
+        "SELECT id FROM person a JOIN person b USING (id) LEFT JOIN person c USING (id) \
+         JOIN orders ON order_id = id WHERE id = 5",
+    )
+    .unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: a.id
+      Filter: a.id = Int64(5)
+        Inner Join:  Filter: orders.order_id = a.id
+          Left Join: Using a.id = c.id
+            Inner Join: Using a.id = b.id
+              SubqueryAlias: a
+                TableScan: person
+              SubqueryAlias: b
+                TableScan: person
+            SubqueryAlias: c
+              TableScan: person
+          TableScan: orders
+    "
+    );
 }
 
 /// In ORDER BY a bare name is an output's, and a name inside an expression a column's
@@ -1386,7 +1453,7 @@ fn natural_right_join() {
     assert_snapshot!(
         plan,
         @r"
-    Projection: a.l_item_id
+    Projection: b.l_item_id
       Right Join: Using a.l_orderkey = b.l_orderkey, a.l_item_id = b.l_item_id, a.l_description = b.l_description, a.l_extendedprice = b.l_extendedprice, a.price = b.price
         SubqueryAlias: a
           TableScan: lineitem
@@ -6029,9 +6096,9 @@ fn test_using_join_wildcard_schema() {
     assert_eq!(
         plan.schema().field_names(),
         [
+            "t3.c".to_string(),
             "t1.a".to_string(),
             "t1.b".to_string(),
-            "t2.c".to_string(),
             "t3.d".to_string()
         ]
     );
@@ -6045,9 +6112,9 @@ fn test_using_join_wildcard_schema() {
     assert_eq!(
         plan.schema().field_names(),
         [
+            "t2.c".to_string(),
             "t1.a".to_string(),
             "t1.b".to_string(),
-            "t2.c".to_string(),
             "t3.d".to_string()
         ]
     );

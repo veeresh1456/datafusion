@@ -14,8 +14,8 @@ use std::sync::{Arc, LazyLock};
 use crate::error::{_plan_err, _schema_err, DataFusionError, Result};
 use crate::metadata::written_name;
 use crate::{
-    Column, FunctionalDependencies, SchemaError, TableReference, field_not_found,
-    unqualified_field_not_found,
+    Column, FunctionalDependencies, JoinType, SchemaError, TableReference,
+    field_not_found, unqualified_field_not_found,
 };
 
 use arrow::compute::can_cast_types;
@@ -97,7 +97,7 @@ pub type DFSchemaRef = Arc<DFSchema>;
 /// let schema: &Schema = df_schema.as_arrow();
 /// assert_eq!(schema.fields().len(), 1);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct DFSchema {
     /// Inner Arrow schema reference.
     inner: SchemaRef,
@@ -106,7 +106,34 @@ pub struct DFSchema {
     field_qualifiers: Vec<Option<TableReference>>,
     /// Stores functional dependencies in the schema.
     functional_dependencies: FunctionalDependencies,
+    /// The keys of `JOIN .. USING` and `NATURAL JOIN`, in the order `*` has them
+    merged_keys: Vec<MergedKey>,
 }
+
+/// A key of `JOIN .. USING` or `NATURAL JOIN`: one column to a query, though the schema
+/// has one of each side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedKey {
+    pub name: String,
+    /// The columns that are this key.
+    pub columns: Vec<Column>,
+    /// The key's value is the first of these that is not NULL: the left side's, in a
+    /// RIGHT JOIN the right side's, and in a FULL JOIN both.
+    pub values: Vec<Column>,
+    /// The index of the join's first field, before which `*` has the key.
+    pub start: usize,
+}
+
+/// The merged keys only say how a query's names are read, so they don't count.
+impl PartialEq for DFSchema {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+            && self.field_qualifiers == other.field_qualifiers
+            && self.functional_dependencies == other.functional_dependencies
+    }
+}
+
+impl Eq for DFSchema {}
 
 impl DFSchema {
     /// Creates an empty `DFSchema`
@@ -115,6 +142,7 @@ impl DFSchema {
             inner: Arc::new(Schema::new([])),
             field_qualifiers: vec![],
             functional_dependencies: FunctionalDependencies::empty(),
+            merged_keys: vec![],
         }
     }
 
@@ -153,6 +181,7 @@ impl DFSchema {
             inner: schema,
             field_qualifiers: qualifiers,
             functional_dependencies: FunctionalDependencies::empty(),
+            merged_keys: vec![],
         };
         dfschema.check_names()?;
         Ok(dfschema)
@@ -169,6 +198,7 @@ impl DFSchema {
             inner: schema,
             field_qualifiers: vec![None; field_count],
             functional_dependencies: FunctionalDependencies::empty(),
+            merged_keys: vec![],
         };
         dfschema.check_names()?;
         Ok(dfschema)
@@ -187,6 +217,7 @@ impl DFSchema {
             inner: schema.clone().into(),
             field_qualifiers: vec![Some(qualifier); schema.fields.len()],
             functional_dependencies: FunctionalDependencies::empty(),
+            merged_keys: vec![],
         };
         schema.check_names()?;
         Ok(schema)
@@ -201,6 +232,7 @@ impl DFSchema {
             inner: Arc::clone(schema),
             field_qualifiers: qualifiers,
             functional_dependencies: FunctionalDependencies::empty(),
+            merged_keys: vec![],
         };
         dfschema.check_names()?;
         Ok(dfschema)
@@ -222,6 +254,7 @@ impl DFSchema {
             inner: Arc::clone(&self.inner),
             field_qualifiers: qualifiers,
             functional_dependencies: self.functional_dependencies.clone(),
+            merged_keys: vec![],
         })
     }
 
@@ -292,9 +325,100 @@ impl DFSchema {
             inner: Arc::new(new_schema_with_metadata),
             field_qualifiers: new_qualifiers,
             functional_dependencies: FunctionalDependencies::empty(),
+            merged_keys: vec![],
         };
         new_self.check_names()?;
-        Ok(new_self)
+        Ok(new_self.with_merged_keys_of(self, schema, JoinType::Inner))
+    }
+
+    /// This schema of a join of `left` and `right` with the merged keys that these have.
+    pub fn with_merged_keys_of(
+        mut self,
+        left: &DFSchema,
+        right: &DFSchema,
+        join_type: JoinType,
+    ) -> Self {
+        let (has_left, has_right) = match join_type {
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => (true, false),
+            JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+                (false, true)
+            }
+            _ => (true, true),
+        };
+        self.merged_keys.clear();
+        if has_left {
+            self.merged_keys.extend_from_slice(&left.merged_keys);
+        }
+        if has_right {
+            let offset = if has_left { left.fields().len() } else { 0 };
+            self.merged_keys
+                .extend(right.merged_keys.iter().cloned().map(|key| MergedKey {
+                    start: key.start + offset,
+                    ..key
+                }));
+        }
+        self
+    }
+
+    /// This schema of a join of `left` and `right` by `USING (names)`, with these merged.
+    pub fn with_using_keys(
+        mut self,
+        left: &DFSchema,
+        right: &DFSchema,
+        join_type: JoinType,
+        names: &[String],
+    ) -> Self {
+        if !matches!(
+            join_type,
+            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
+        ) {
+            return self;
+        }
+        let of_side = |side: &DFSchema, name: &str| match side.merged_key(name) {
+            Some(key) => (key.columns.clone(), key.values.clone()),
+            None => {
+                let columns = side.columns_with_unqualified_name(name);
+                (columns.clone(), columns)
+            }
+        };
+        let keys = names.iter().map(|name| {
+            let (left_columns, left_values) = of_side(left, name);
+            let (right_columns, right_values) = of_side(right, name);
+            MergedKey {
+                name: name.clone(),
+                columns: [left_columns, right_columns].concat(),
+                values: match join_type {
+                    JoinType::Right => right_values,
+                    JoinType::Full => [left_values, right_values].concat(),
+                    _ => left_values,
+                },
+                start: 0,
+            }
+        });
+        self.merged_keys.retain(|key| !names.contains(&key.name));
+        self.merged_keys = keys.chain(self.merged_keys).collect();
+        self
+    }
+
+    /// The keys of `JOIN .. USING` and `NATURAL JOIN` in this schema
+    pub fn merged_keys(&self) -> &[MergedKey] {
+        &self.merged_keys
+    }
+
+    /// The merged key that `name` stands for without a table: `None` if a table has a
+    /// column of the name that is not the key's.
+    pub fn merged_key(&self, name: &str) -> Option<&MergedKey> {
+        self.merged_keys.iter().find(|key| {
+            let is_key = |qualifier: &TableReference| {
+                let mut tables = key.columns.iter().filter_map(|c| c.relation.as_ref());
+                tables.any(|table| table == qualifier)
+            };
+            key.name == name
+                && self
+                    .iter()
+                    .filter(|(_, field)| field.name() == name)
+                    .all(|(qualifier, _)| qualifier.is_none_or(is_key))
+        })
     }
 
     /// Modify this schema by appending the fields from the supplied schema, ignoring any
@@ -348,6 +472,11 @@ impl DFSchema {
         let finished_with_metadata = finished.with_metadata(metadata);
         self.inner = finished_with_metadata.into();
         self.field_qualifiers.extend(qualifiers);
+        for key in &other_schema.merged_keys {
+            if !self.merged_keys.contains(key) {
+                self.merged_keys.push(key.clone());
+            }
+        }
     }
 
     /// Get a list of fields for this schema
@@ -865,6 +994,7 @@ impl DFSchema {
             field_qualifiers: vec![None; self.inner.fields.len()],
             inner: self.inner,
             functional_dependencies: self.functional_dependencies,
+            merged_keys: vec![],
         }
     }
 
@@ -875,6 +1005,7 @@ impl DFSchema {
             field_qualifiers: vec![Some(qualifier); self.inner.fields.len()],
             inner: self.inner,
             functional_dependencies: self.functional_dependencies,
+            merged_keys: vec![],
         }
     }
 
@@ -1158,6 +1289,7 @@ impl TryFrom<SchemaRef> for DFSchema {
             inner: schema,
             field_qualifiers: vec![None; field_count],
             functional_dependencies: FunctionalDependencies::empty(),
+            merged_keys: vec![],
         };
         dfschema.check_names()?;
         Ok(dfschema)
@@ -1215,6 +1347,7 @@ impl ToDFSchema for Vec<Field> {
             inner: schema.into(),
             field_qualifiers: vec![None; field_count],
             functional_dependencies: FunctionalDependencies::empty(),
+            merged_keys: vec![],
         };
         Ok(dfschema)
     }
@@ -1701,6 +1834,7 @@ mod tests {
             inner: Arc::clone(&arrow_schema_ref),
             field_qualifiers: vec![None; arrow_schema_ref.fields.len()],
             functional_dependencies: FunctionalDependencies::empty(),
+            merged_keys: vec![],
         };
         let df_schema_ref = Arc::new(df_schema.clone());
 
@@ -1747,6 +1881,7 @@ mod tests {
             inner: Arc::clone(&schema),
             field_qualifiers: vec![None; schema.fields.len()],
             functional_dependencies: FunctionalDependencies::empty(),
+            merged_keys: vec![],
         };
 
         assert_eq!(df_schema.inner.metadata(), schema.metadata())

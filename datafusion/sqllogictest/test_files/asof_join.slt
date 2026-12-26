@@ -125,9 +125,8 @@ ORDER BY l.id;
 6 NULL NULL
 7 A NULL
 
-# SELECT * exposes the USING key once, keeping the key whose qualifier sorts
-# first (`l` < `r` keeps the left key).
-query ITPPT
+# SELECT * exposes the USING key once and first, as the left key.
+query TIPPT
 SELECT *
 FROM asof_left l
 ASOF JOIN asof_right r
@@ -135,17 +134,16 @@ MATCH_CONDITION (l.ts >= r.ts)
 USING (grp)
 ORDER BY l.id;
 ----
-1 A 2024-01-01T09:00:01 NULL NULL
-2 A 2024-01-01T09:00:04 2024-01-01T09:00:04 a4
-3 A 2024-01-01T09:00:07 2024-01-01T09:00:06 a6
-4 B 2024-01-01T09:00:02 2024-01-01T09:00:01 b1
-5 B 2024-01-01T09:00:08 2024-01-01T09:00:06 b6
-6 NULL 2024-01-01T09:00:03 NULL NULL
-7 A NULL NULL NULL
+A 1 2024-01-01T09:00:01 NULL NULL
+A 2 2024-01-01T09:00:04 2024-01-01T09:00:04 a4
+A 3 2024-01-01T09:00:07 2024-01-01T09:00:06 a6
+B 4 2024-01-01T09:00:02 2024-01-01T09:00:01 b1
+B 5 2024-01-01T09:00:08 2024-01-01T09:00:06 b6
+NULL 6 2024-01-01T09:00:03 NULL NULL
+A 7 NULL NULL NULL
 
-# With the right alias sorting first, SELECT * keeps the right key, which is
-# NULL for unmatched left rows.
-query IPTPT
+# Also where the right alias sorts first.
+query TIPPT
 SELECT *
 FROM asof_left x
 ASOF JOIN asof_right a
@@ -154,8 +152,8 @@ USING (grp)
 WHERE x.id IN (1, 2)
 ORDER BY x.id;
 ----
-1 2024-01-01T09:00:01 NULL NULL NULL
-2 2024-01-01T09:00:04 A 2024-01-01T09:00:04 a4
+A 1 2024-01-01T09:00:01 NULL NULL
+A 2 2024-01-01T09:00:04 2024-01-01T09:00:04 a4
 
 # Equality keys are optional.
 query IT
