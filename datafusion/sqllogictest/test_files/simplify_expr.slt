@@ -502,6 +502,9 @@ false false true
 true true true
 NULL NULL false
 
+statement ok
+set datafusion.sql_parser.parse_float_as_decimal = true;
+
 query I
 select v from int_prices where cast(v as decimal(10,2)) = 4.00;
 ----
@@ -516,6 +519,9 @@ logical_plan
 physical_plan
 01)FilterExec: v@0 = 4
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+set datafusion.sql_parser.parse_float_as_decimal = false;
 
 statement ok
 drop table int_prices;
