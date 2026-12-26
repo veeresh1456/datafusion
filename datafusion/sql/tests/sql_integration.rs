@@ -939,10 +939,10 @@ fn select_repeated_name_used() {
         "SELECT CAST(age AS DOUBLE) AS age, age FROM person ORDER BY CAST(age AS DOUBLE)",
         "SELECT CAST(id AS TEXT) AS id, id FROM person JOIN (SELECT id FROM person) q \
          USING (id) ORDER BY id + 0",
-        "SELECT -id AS id FROM person JOIN (SELECT id FROM person) AS b USING (id) \
-         ORDER BY id + 0",
-        "SELECT -id AS id FROM person JOIN (SELECT id FROM person) AS b USING (id) \
-         GROUP BY id HAVING -id < 0",
+        "SELECT -age AS age FROM person JOIN (SELECT age FROM person) AS b USING (age) \
+         ORDER BY age + 0",
+        "SELECT -age AS age FROM person JOIN (SELECT age FROM person) AS b USING (age) \
+         GROUP BY age HAVING -age < 0",
     ] {
         logical_plan(sql).expect(sql);
     }
