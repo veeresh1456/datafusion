@@ -391,7 +391,7 @@ async fn filter_yields(
     // set up a FilterExec that will filter out entire batches
     let filter_expr = binary(
         col("value", &inf.schema())?,
-        Operator::Lt,
+        Lt,
         lit(i64::MIN),
         &inf.schema(),
     )?;
