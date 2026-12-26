@@ -124,6 +124,16 @@ pub struct PullUpCorrelatedExpr {
     /// it is visiting, outermost first. Inside the alias it starts anew: the
     /// tables there have names that mean other tables, or none, outside it.
     outer_scopes: Vec<RelationScope>,
+    /// For each node on that same path, how many `join_filters` and
+    /// `correlated_filters` there were before the pull up visited its inputs. One
+    /// entry per node, pushed and popped with [`Self::column_refs_above`].
+    filters_before: Vec<[usize; 2]>,
+    /// How many columns [`Self::rename_hidden_cols`] has given a name.
+    renamed_cols: usize,
+    /// Whether a `HAVING` drops the row that an ungrouped aggregate gives for no
+    /// rows, `count(*) > 0`. An outer row without a match then has no row of the
+    /// subquery at all.
+    pub having_drops_empty_input: bool,
 }
 
 impl Default for PullUpCorrelatedExpr {
@@ -153,6 +163,9 @@ impl PullUpCorrelatedExpr {
             depends_only_on_input_having_rows_above: Vec::new(),
             groups_rows_above: Vec::new(),
             outer_scopes: Vec::new(),
+            filters_before: Vec::new(),
+            renamed_cols: 0,
+            having_drops_empty_input: false,
         }
     }
 
@@ -226,6 +239,8 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             self.swap_scope(&mut outside);
             self.outer_scopes.push(outside);
         }
+        self.filters_before
+            .push([self.join_filters.len(), self.correlated_filters.len()]);
 
         // This match is exhaustive on purpose. A correlated filter moves above
         // a node only when the node is known to keep the result the same. Add
@@ -249,15 +264,28 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 // it alone, so that the body shared by every scan keeps its schema.
                 let continuation =
                     Arc::unwrap_or_clone(cte.continuation).rewrite(self)?;
+                let input_map = self
+                    .collected_count_expr_map
+                    .get(&continuation.data)
+                    .cloned();
+                let new_plan = LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
+                    MaterializedCte {
+                        continuation: Arc::new(continuation.data),
+                        ..cte
+                    },
+                ));
+                if let Some(input_map) = input_map {
+                    self.collected_count_expr_map
+                        .insert(new_plan.clone(), input_map);
+                }
+                let recursion = match continuation.tnr {
+                    TreeNodeRecursion::Stop => TreeNodeRecursion::Stop,
+                    _ => TreeNodeRecursion::Jump,
+                };
                 Ok(Transformed::new(
-                    LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
-                        MaterializedCte {
-                            continuation: Arc::new(continuation.data),
-                            ..cte
-                        },
-                    )),
+                    new_plan,
                     continuation.transformed,
-                    TreeNodeRecursion::Jump,
+                    recursion,
                 ))
             }
             // A correlated filter can only move above a join from a side whose
@@ -347,6 +375,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                         self.column_refs_above.pop();
                         self.depends_only_on_input_having_rows_above.pop();
                         self.groups_rows_above.pop();
+                        self.filters_before.pop();
                         let mut t = self.f_down((*limit.input).clone())?;
                         t.transformed = true;
                         Ok(t)
@@ -424,6 +453,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
         self.column_refs_above.pop();
         self.depends_only_on_input_having_rows_above.pop();
         self.groups_rows_above.pop();
+        let filters_before = self.filters_before.pop().unwrap_or_default();
         let rows_are_grouped = self.groups_rows_above.contains(&true);
         // An aggregate below keeps its count bug handling, which knows only the
         // nodes the query wrote.
@@ -493,6 +523,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     }
                 }
 
+                let mut drops_empty_input = false;
                 let mut expr_result_map_for_count_bug = HashMap::new();
                 let pull_up_expr_opt = if let Some(expr_result_map) =
                     self.collected_count_expr_map.get(&*plan_filter.input)
@@ -503,6 +534,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                             Arc::clone(plan_filter.input.schema()),
                             expr_result_map,
                             &mut expr_result_map_for_count_bug,
+                            &mut drops_empty_input,
                         )?
                     } else {
                         None
@@ -510,6 +542,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 } else {
                     None
                 };
+                self.having_drops_empty_input |= drops_empty_input;
 
                 if self.exists_sub_query
                     && self.pull_up_having_expr.is_some()
@@ -594,10 +627,17 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     &self.correlated_subquery_cols_map,
                     &mut local_correlated_cols,
                 );
+                let Some(added) = self.rename_hidden_cols(
+                    projection,
+                    &mut local_correlated_cols,
+                    filters_before,
+                )?
+                else {
+                    self.can_pull_up = false;
+                    return Ok(Transformed::new(plan, false, TreeNodeRecursion::Stop));
+                };
                 let mut exprs = projection.expr.clone();
-                exprs.extend(
-                    self.rename_hidden_cols(projection, &mut local_correlated_cols)?,
-                );
+                exprs.extend(added);
                 // add missing columns to Projection
                 let mut missing_exprs = self.collect_missing_exprs(
                     &exprs,
@@ -1017,50 +1057,60 @@ impl PullUpCorrelatedExpr {
         }
     }
 
-    /// The list of an `IN` may cast the column that a condition reads too, and
-    /// `CAST(o.k AS ..)` takes the name `o.k`. Gives each such column of `cols` a
-    /// name of its own, in the filters that read it too, and returns the
-    /// expressions the projection has to add.
+    /// Gives each of `cols` whose name an expression of `projection` has taken,
+    /// `CAST(o.k AS ..)` or `max(o.k) AS k`, a name of its own, in the filters
+    /// that read it too. Returns the expressions the projection has to add.
     ///
-    /// Only for the `IN`'s own list, the subquery's root: every filter gathered
-    /// is from below it, so the name means the same column in each.
+    /// `None` if a filter that is not from below the projection, one of those
+    /// `filters_before` counts, reads such a column. Two derived tables without
+    /// an alias may each read a table `o`, so that column may be the other's.
     fn rename_hidden_cols(
         &mut self,
         projection: &Projection,
         cols: &mut BTreeSet<Column>,
-    ) -> Result<Vec<Expr>> {
-        if self.in_predicate_opt.is_none() || !self.column_refs_above.is_empty() {
-            return Ok(vec![]);
-        }
+        filters_before: [usize; 2],
+    ) -> Result<Option<Vec<Expr>>> {
+        let taken = projection
+            .expr
+            .iter()
+            .map(Expr::qualified_name)
+            .collect::<Vec<_>>();
         let schema = projection.input.schema();
         let names = cols.clone();
         let mut renamed = HashMap::new();
         let mut added = vec![];
         for col in &names {
             let col_expr = Expr::Column(col.clone());
-            if projection.expr.contains(&col_expr)
-                || !collides_with_existing(&projection.expr, &col_expr)
-                || !schema.has_column(col)
-            {
+            let hidden = taken.iter().any(|(relation, name)| {
+                relation.is_none() && (*name == col.name || *name == col.flat_name())
+            });
+            if !hidden || projection.expr.contains(&col_expr) || !schema.has_column(col) {
                 continue;
             }
-            let name = (1..)
-                .map(|n| format!("__correlated_col_{n}"))
-                .find(|name| {
-                    !schema.has_column_with_unqualified_name(name)
-                        && !renamed.values().any(|col: &Column| col.name == *name)
-                })
-                .unwrap_or_default();
+            let name = loop {
+                self.renamed_cols += 1;
+                let name = format!("__correlated_col_{}", self.renamed_cols);
+                if !schema.has_column_with_unqualified_name(&name) {
+                    break name;
+                }
+            };
             added.push(col_expr.alias(name.clone()));
             renamed.insert(col, Column::new_unqualified(name));
         }
         if renamed.is_empty() {
-            return Ok(added);
+            return Ok(Some(added));
         }
 
-        for filters in [&mut self.join_filters, &mut self.correlated_filters] {
-            for filter in filters {
-                *filter = rename_columns(std::mem::take(filter), &renamed)?;
+        for (filters, before) in [&mut self.join_filters, &mut self.correlated_filters]
+            .into_iter()
+            .zip(filters_before)
+        {
+            for (at, filter) in filters.iter_mut().enumerate() {
+                if at >= before {
+                    *filter = rename_columns(std::mem::take(filter), &renamed)?;
+                } else if filter.column_refs().iter().any(|c| renamed.contains_key(c)) {
+                    return Ok(None);
+                }
             }
         }
         let new_name = |col: &Column| renamed.get(col).unwrap_or(col).clone();
@@ -1068,7 +1118,7 @@ impl PullUpCorrelatedExpr {
             *held = held.iter().map(new_name).collect();
         }
         *cols = names.iter().map(new_name).collect();
-        Ok(added)
+        Ok(Some(added))
     }
 
     fn collect_missing_exprs(
@@ -1647,6 +1697,7 @@ fn filter_exprs_evaluation_result_on_empty_batch(
     schema: DFSchemaRef,
     input_expr_result_map_for_count_bug: &ExprResultMap,
     expr_result_map_for_count_bug: &mut ExprResultMap,
+    drops_empty_input: &mut bool,
 ) -> Result<Option<Expr>> {
     let result_expr = filter_expr
         .clone()
@@ -1671,6 +1722,7 @@ fn filter_exprs_evaluation_result_on_empty_batch(
             Expr::Literal(ScalarValue::Null, _)
             | Expr::Literal(ScalarValue::Boolean(None), _)
             | Expr::Literal(ScalarValue::Boolean(Some(false)), _) => {
+                *drops_empty_input = true;
                 for (name, exprs) in input_expr_result_map_for_count_bug {
                     expr_result_map_for_count_bug.insert(name.clone(), exprs.clone());
                 }
