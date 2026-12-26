@@ -251,6 +251,10 @@ create table decimal_prices(
   (5.00, 5.00, 5, 5.0000),
   (NULL, NULL, NULL, NULL);
 
+# Its literals are read as decimals: a decimal column beside a float is compared as Float64
+statement ok
+set datafusion.sql_parser.parse_float_as_decimal = true;
+
 query TT
 explain select price from decimal_prices where price = 4.00;
 ----
@@ -376,6 +380,9 @@ logical_plan
 physical_plan
 01)FilterExec: price36@0 = 4.0000
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+set datafusion.sql_parser.parse_float_as_decimal = false;
 
 statement ok
 drop table decimal_prices;

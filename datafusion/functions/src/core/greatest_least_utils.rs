@@ -7,7 +7,9 @@ use arrow::compute::kernels::zip::zip;
 use arrow::datatypes::DataType;
 use datafusion_common::{Result, ScalarValue, assert_or_internal_err, plan_err};
 use datafusion_expr_common::columnar_value::ColumnarValue;
-use datafusion_expr_common::type_coercion::binary::comparison_coercion;
+use datafusion_expr_common::type_coercion::binary::{
+    comparison_coercion, float_with_decimal,
+};
 use std::sync::Arc;
 
 pub(super) trait GreatestLeastOperator {
@@ -114,7 +116,11 @@ pub(super) fn find_coerced_type<Op: GreatestLeastOperator>(
     }
     let mut coerced = data_types[0].clone();
     for dt in &data_types[1..] {
-        let Some(next) = comparison_coercion(&coerced, dt) else {
+        // The result is one of the values, so a `real` stays one beside a decimal.
+        let next = float_with_decimal(&coerced, dt)
+            .cloned()
+            .or_else(|| comparison_coercion(&coerced, dt));
+        let Some(next) = next else {
             return plan_err!("Cannot find a common type for arguments to {}", Op::NAME);
         };
         coerced = next;

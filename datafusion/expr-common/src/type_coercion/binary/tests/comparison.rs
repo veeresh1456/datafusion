@@ -451,7 +451,7 @@ fn test_type_coercion_compare() -> Result<()> {
         DataType::Float64,
         DataType::Decimal128(10, 3),
         Operator::Gt,
-        DataType::Decimal128(30, 15)
+        DataType::Float64
     );
     test_coercion_binary_rule!(
         DataType::Int64,
@@ -874,6 +874,37 @@ fn test_type_union_coercion_prefers_string() {
     assert_eq!(
         type_union_coercion(&DataType::Int32, &DataType::Int64),
         Some(DataType::Int64)
+    );
+}
+
+/// A float beside a decimal is compared as `Float64`, as PostgreSQL's operators
+/// do, and unified as the float's own type, as `real` and `numeric` are `real`:
+/// a decimal of fixed scale holds neither `1e-20`, `1e300` nor `NaN`.
+#[test]
+fn test_float_with_decimal() {
+    use DataType::*;
+    for float in [Float16, Float32, Float64] {
+        for decimal in [
+            Decimal32(9, 2),
+            Decimal64(18, 2),
+            Decimal128(10, 3),
+            Decimal256(50, 3),
+        ] {
+            for (lhs, rhs) in [(&float, &decimal), (&decimal, &float)] {
+                assert_eq!(comparison_coercion(lhs, rhs), Some(Float64));
+                assert_eq!(type_union_coercion(lhs, rhs), Some(float.clone()));
+                assert_eq!(
+                    type_union_resolution(&[lhs.clone(), rhs.clone()]),
+                    Some(float.clone())
+                );
+            }
+        }
+    }
+    // The elements of two arrays.
+    let list = |t: &DataType| DataType::new_list(t.clone(), true);
+    assert_eq!(
+        type_union_resolution(&[list(&Decimal128(1, 1)), list(&Float32)]),
+        Some(list(&Float32))
     );
 }
 

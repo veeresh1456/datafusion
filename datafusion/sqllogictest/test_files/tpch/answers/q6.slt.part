@@ -16,6 +16,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
+# Its literals are read as decimals: a decimal column beside a float is compared as Float64
+statement ok
+set datafusion.sql_parser.parse_float_as_decimal = true;
+
 query R
 select
     sum(l_extendedprice * l_discount) as revenue
@@ -28,3 +32,6 @@ where
   and l_quantity < 24;
 ----
 11803420.2534
+
+statement ok
+set datafusion.sql_parser.parse_float_as_decimal = false;

@@ -33,7 +33,8 @@ use datafusion_expr::expr_rewriter::coerce_plan_expr_for_schema;
 use datafusion_expr::expr_schema::{cast_subquery, cast_subquery_columns};
 use datafusion_expr::logical_plan::Subquery;
 use datafusion_expr::type_coercion::binary::{
-    comparison_coercion_with_session_timezone, like_coercion, regex_coercion,
+    comparison_coercion_with_session_timezone, float_with_decimal, like_coercion,
+    regex_coercion,
 };
 use datafusion_expr::type_coercion::functions::{
     UDFCoercionExt, fields_with_udf, value_fields_with_higher_order_udf_and_lambdas,
@@ -969,14 +970,24 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     .iter()
                     .map(|list_expr| list_expr.get_type(self.schema))
                     .collect::<Result<Vec<_>>>()?;
+                // PostgreSQL makes two constants or more an array, whose elements and
+                // `x` have one type: `real_col IN (0.3, 0.5)` finds the `real` 0.3,
+                // which `real_col = 0.3` compares as `Float64` and doesn't.
+                let is_array =
+                    list.iter().filter(|value| !value.any_column_refs()).count() > 1;
                 let result_type = list_data_types.iter().try_fold(
                     expr_data_type.clone(),
                     |coerced_type, list_data_type| {
-                        comparison_coercion_with_session_timezone(
-                            &coerced_type,
-                            list_data_type,
-                            self.session_time_zone,
-                        )
+                        float_with_decimal(&coerced_type, list_data_type)
+                            .filter(|_| is_array)
+                            .cloned()
+                            .or_else(|| {
+                                comparison_coercion_with_session_timezone(
+                                    &coerced_type,
+                                    list_data_type,
+                                    self.session_time_zone,
+                                )
+                            })
                     },
                 );
                 match result_type {

@@ -857,7 +857,9 @@ fn type_union_resolution_coercion(
                 .collect();
             Some(DataType::Struct(fields.into()))
         }
-        _ => binary_numeric_coercion(lhs_type, rhs_type)
+        _ => float_with_decimal(lhs_type, rhs_type)
+            .cloned()
+            .or_else(|| binary_numeric_coercion(lhs_type, rhs_type))
             .or_else(|| list_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
             .or_else(|| map_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
             .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
@@ -972,7 +974,9 @@ pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<D
     if lhs_type.equals_datatype(rhs_type) {
         return Some(lhs_type.clone());
     }
-    binary_numeric_coercion(lhs_type, rhs_type)
+    float_with_decimal(lhs_type, rhs_type)
+        .cloned()
+        .or_else(|| binary_numeric_coercion(lhs_type, rhs_type))
         .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, type_union_coercion))
         .or_else(|| ree_coercion(lhs_type, rhs_type, true, type_union_coercion))
         .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
@@ -1150,6 +1154,25 @@ fn string_temporal_coercion(
     match_rule(lhs_type, rhs_type).or_else(|| match_rule(rhs_type, lhs_type))
 }
 
+/// The float of a float and a decimal, `None` for any other pair.
+///
+/// It is the common type of the two where values are unified: a float has values
+/// that no decimal holds (`1e300`, `1e-20`, `NaN`), and PostgreSQL unifies `real`
+/// and `numeric` as `real`. A comparison reads both as `Float64`, see
+/// [`binary_numeric_coercion`].
+pub fn float_with_decimal<'a>(
+    lhs_type: &'a DataType,
+    rhs_type: &'a DataType,
+) -> Option<&'a DataType> {
+    if lhs_type.is_floating() && rhs_type.is_decimal() {
+        Some(lhs_type)
+    } else if lhs_type.is_decimal() && rhs_type.is_floating() {
+        Some(rhs_type)
+    } else {
+        None
+    }
+}
+
 /// Coerce `lhs_type` and `rhs_type` to a common type where both are numeric
 pub fn binary_numeric_coercion(
     lhs_type: &DataType,
@@ -1162,6 +1185,11 @@ pub fn binary_numeric_coercion(
     // same type => all good
     if lhs_type == rhs_type {
         return Some(lhs_type.clone());
+    }
+
+    // As PostgreSQL's operators: a decimal's few places would round the float.
+    if float_with_decimal(lhs_type, rhs_type).is_some() {
+        return Some(DataType::Float64);
     }
 
     if let Some(t) = decimal_coercion(lhs_type, rhs_type) {

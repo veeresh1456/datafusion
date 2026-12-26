@@ -16,6 +16,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
+# Its literals are read as decimals: a decimal column beside a float is compared as Float64
+statement ok
+set datafusion.sql_parser.parse_float_as_decimal = true;
+
 query TT
 explain select
     cntrycode,
@@ -91,3 +95,6 @@ physical_plan
 17)------AggregateExec: mode=Partial, gby=[], aggr=[avg(customer.c_acctbal)]
 18)--------FilterExec: c_acctbal@1 > 0.00 AND substr(c_phone@0, 1, 2) IN (SET) ([13, 31, 23, 29, 30, 18, 17]), projection=[c_acctbal@1]
 19)----------DataSourceExec: file_groups={4 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/tpch/data/customer.tbl:0..606529], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/tpch/data/customer.tbl:606529..1213058], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/tpch/data/customer.tbl:1213058..1819587], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/tpch/data/customer.tbl:1819587..2426114]]}, projection=[c_phone, c_acctbal], constraints=[PrimaryKey([0])], file_type=csv, has_header=false
+
+statement ok
+set datafusion.sql_parser.parse_float_as_decimal = false;
