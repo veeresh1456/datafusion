@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use crate::array_agg::ArrayAgg;
 
-use arrow::array::{ArrayRef, AsArray, BooleanArray, LargeStringArray};
+use arrow::array::{
+    ArrayRef, AsArray, BooleanArray, LargeStringArray, LargeStringBuilder,
+};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::{as_generic_string_array, as_string_view_array};
 use datafusion_common::{
@@ -388,8 +390,15 @@ impl GroupsAccumulator for StringAggGroupsAccumulator {
             .sum();
         self.total_data_bytes -= emitted_bytes;
 
-        let result: ArrayRef = Arc::new(LargeStringArray::from(to_emit));
-        Ok(result)
+        // The groups' strings and this copy of them exist side by side, outside
+        // of the memory pool. So the copy takes no more than its bytes, where a
+        // buffer that grows ends at up to twice as many, and each string is
+        // freed once it is copied.
+        let mut result = LargeStringBuilder::with_capacity(to_emit.len(), emitted_bytes);
+        for value in to_emit {
+            result.append_option(value);
+        }
+        Ok(Arc::new(result.finish()))
     }
 
     fn evaluate_preserving(&mut self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
@@ -929,6 +938,25 @@ mod tests {
         // Group 2 (now shifted to index 0) should still be intact
         let result = evaluate_groups(&mut acc, EmitTo::All);
         assert_eq!(result, vec![Some("c,f".to_string())]);
+        Ok(())
+    }
+
+    /// The result stands beside the groups' strings, so its buffer holds their
+    /// bytes and not the up to twice as many of one that grew.
+    #[test]
+    fn groups_are_copied_into_a_buffer_of_their_size() -> Result<()> {
+        let mut acc = make_groups_acc(",");
+        let values: ArrayRef = Arc::new(LargeStringArray::from_iter_values(
+            (0..5).map(|i| char::from(b'a' + i).to_string().repeat(1000)),
+        ));
+        acc.update_batch(&[values], &[0, 1, 2, 3, 4], None, 6)?;
+
+        let result = acc.evaluate(EmitTo::All)?;
+        let result = result.as_string::<i64>();
+        assert_eq!(result.values().len(), 5000);
+        assert_eq!(result.values().capacity(), 5000);
+        assert_eq!(result.value(4), "e".repeat(1000));
+        assert!(result.is_null(5));
         Ok(())
     }
 
