@@ -46,6 +46,8 @@ struct SpillPoolShared {
     spill_manager: Arc<SpillManager>,
     /// Pool-level waker to notify when new files are available (single reader)
     waker: Option<Waker>,
+    /// The reader was dropped, so nobody reads what is written from here on
+    reader_dropped: bool,
     /// FIFO queue of open write files. The queue may contain multiple items when multiple
     /// writers concurrently write to the pool.
     /// Each write file has its own lock to allow I/O without blocking queue access.
@@ -63,6 +65,7 @@ impl SpillPoolShared {
             new_files: VecDeque::new(),
             spill_manager,
             waker: None,
+            reader_dropped: false,
             open_write_files: VecDeque::new(),
             remaining_writer_count: 1,
         }
@@ -150,7 +153,10 @@ impl Drop for SpillPoolSink {
             for file in files {
                 // Finish the current writer if it exists, without the file's lock
                 let writer = file.lock().writer.take();
-                if let Some(mut writer) = writer {
+                // Without a reader, as in a cancelled query, it is only dropped: to finish it
+                // may wait for a remote backend, for one file after another
+                let reader_dropped = self.shared.lock().reader_dropped;
+                if let Some(mut writer) = writer.filter(|_| !reader_dropped) {
                     // Ignore errors on drop - we're in destructor
                     let _ = writer.finish();
                 }
@@ -724,6 +730,12 @@ impl SpillPoolReader {
             files: VecDeque::new(),
             schema,
         }
+    }
+}
+
+impl Drop for SpillPoolReader {
+    fn drop(&mut self) {
+        self.shared.lock().reader_dropped = true;
     }
 }
 
