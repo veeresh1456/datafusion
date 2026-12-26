@@ -19,7 +19,6 @@ use datafusion_common::{
     DataFusionError, JoinSide, JoinType, ScalarValue, exec_datafusion_err,
 };
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
-use datafusion_expr_common::operator::Operator;
 use datafusion_expr_common::operator::Operator::{Divide, Eq, Gt, Lt, Modulo, Plus};
 use datafusion_functions_aggregate::min_max;
 use datafusion_physical_expr::Partitioning;
