@@ -148,14 +148,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             ) => LogicalPlanBuilder::from(left_plan)
                 .union_by_name_distinct(right_plan)?
                 .build(),
-            (SetOperator::Intersect, SetQuantifier::All) => {
-                LogicalPlanBuilder::intersect(left_plan, right_plan, true)
-            }
             (SetOperator::Intersect, SetQuantifier::Distinct | SetQuantifier::None) => {
                 LogicalPlanBuilder::intersect(left_plan, right_plan, false)
             }
-            (SetOperator::Except, SetQuantifier::All) => {
-                LogicalPlanBuilder::except(left_plan, right_plan, true)
+            // The joins they would be don't count how often a row is on each side.
+            (SetOperator::Intersect | SetOperator::Except, SetQuantifier::All) => {
+                not_impl_err!(
+                    "{op} ALL is not supported: use {op}, or number the repeated rows with row_number() over the columns"
+                )
             }
             (SetOperator::Except, SetQuantifier::Distinct | SetQuantifier::None) => {
                 LogicalPlanBuilder::except(left_plan, right_plan, false)

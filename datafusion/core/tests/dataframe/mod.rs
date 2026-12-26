@@ -1840,11 +1840,8 @@ async fn intersect() -> Result<()> {
     let d2 = df.clone();
     let plan = df.intersect(d2)?;
     let result = plan.logical_plan().clone();
-    let expected = create_plan(
-        "SELECT c1, c3 FROM aggregate_test_100
-            INTERSECT ALL SELECT c1, c3 FROM aggregate_test_100",
-    )
-    .await?;
+    let side = create_plan("SELECT c1, c3 FROM aggregate_test_100").await?;
+    let expected = LogicalPlanBuilder::intersect(side.clone(), side, true)?;
     assert_same_plan(&result, &expected);
     Ok(())
 }
@@ -1855,11 +1852,8 @@ async fn except() -> Result<()> {
     let d2 = df.clone();
     let plan = df.except(d2)?;
     let result = plan.logical_plan().clone();
-    let expected = create_plan(
-        "SELECT c1, c3 FROM aggregate_test_100
-            EXCEPT ALL SELECT c1, c3 FROM aggregate_test_100",
-    )
-    .await?;
+    let side = create_plan("SELECT c1, c3 FROM aggregate_test_100").await?;
+    let expected = LogicalPlanBuilder::except(side.clone(), side, true)?;
     assert_same_plan(&result, &expected);
     Ok(())
 }

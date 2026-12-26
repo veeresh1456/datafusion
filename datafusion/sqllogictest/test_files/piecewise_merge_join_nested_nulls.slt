@@ -73,9 +73,9 @@ SET datafusion.optimizer.enable_piecewise_merge_join = true;
 
 query I
 WITH actual AS (SELECT * FROM case_list_lt), differences AS (
-(SELECT * FROM actual EXCEPT ALL SELECT * FROM ref_list_lt)
+(SELECT * FROM actual EXCEPT SELECT * FROM ref_list_lt)
 UNION ALL
-(SELECT * FROM ref_list_lt EXCEPT ALL SELECT * FROM actual)
+(SELECT * FROM ref_list_lt EXCEPT SELECT * FROM actual)
 )
 SELECT COUNT(*) FROM differences;
 ----
@@ -113,9 +113,9 @@ SET datafusion.optimizer.enable_piecewise_merge_join = true;
 
 query I
 WITH actual AS (SELECT * FROM case_list_le), differences AS (
-(SELECT * FROM actual EXCEPT ALL SELECT * FROM ref_list_le)
+(SELECT * FROM actual EXCEPT SELECT * FROM ref_list_le)
 UNION ALL
-(SELECT * FROM ref_list_le EXCEPT ALL SELECT * FROM actual)
+(SELECT * FROM ref_list_le EXCEPT SELECT * FROM actual)
 )
 SELECT COUNT(*) FROM differences;
 ----
@@ -153,9 +153,9 @@ SET datafusion.optimizer.enable_piecewise_merge_join = true;
 
 query I
 WITH actual AS (SELECT * FROM case_list_gt), differences AS (
-(SELECT * FROM actual EXCEPT ALL SELECT * FROM ref_list_gt)
+(SELECT * FROM actual EXCEPT SELECT * FROM ref_list_gt)
 UNION ALL
-(SELECT * FROM ref_list_gt EXCEPT ALL SELECT * FROM actual)
+(SELECT * FROM ref_list_gt EXCEPT SELECT * FROM actual)
 )
 SELECT COUNT(*) FROM differences;
 ----
@@ -193,9 +193,9 @@ SET datafusion.optimizer.enable_piecewise_merge_join = true;
 
 query I
 WITH actual AS (SELECT * FROM case_list_ge), differences AS (
-(SELECT * FROM actual EXCEPT ALL SELECT * FROM ref_list_ge)
+(SELECT * FROM actual EXCEPT SELECT * FROM ref_list_ge)
 UNION ALL
-(SELECT * FROM ref_list_ge EXCEPT ALL SELECT * FROM actual)
+(SELECT * FROM ref_list_ge EXCEPT SELECT * FROM actual)
 )
 SELECT COUNT(*) FROM differences;
 ----
@@ -243,9 +243,9 @@ SET datafusion.optimizer.enable_piecewise_merge_join = true;
 
 query I
 WITH actual AS (SELECT * FROM case_struct_lt), differences AS (
-(SELECT * FROM actual EXCEPT ALL SELECT * FROM ref_struct_lt)
+(SELECT * FROM actual EXCEPT SELECT * FROM ref_struct_lt)
 UNION ALL
-(SELECT * FROM ref_struct_lt EXCEPT ALL SELECT * FROM actual)
+(SELECT * FROM ref_struct_lt EXCEPT SELECT * FROM actual)
 )
 SELECT COUNT(*) FROM differences;
 ----
@@ -283,9 +283,9 @@ SET datafusion.optimizer.enable_piecewise_merge_join = true;
 
 query I
 WITH actual AS (SELECT * FROM case_struct_le), differences AS (
-(SELECT * FROM actual EXCEPT ALL SELECT * FROM ref_struct_le)
+(SELECT * FROM actual EXCEPT SELECT * FROM ref_struct_le)
 UNION ALL
-(SELECT * FROM ref_struct_le EXCEPT ALL SELECT * FROM actual)
+(SELECT * FROM ref_struct_le EXCEPT SELECT * FROM actual)
 )
 SELECT COUNT(*) FROM differences;
 ----
@@ -323,9 +323,9 @@ SET datafusion.optimizer.enable_piecewise_merge_join = true;
 
 query I
 WITH actual AS (SELECT * FROM case_struct_gt), differences AS (
-(SELECT * FROM actual EXCEPT ALL SELECT * FROM ref_struct_gt)
+(SELECT * FROM actual EXCEPT SELECT * FROM ref_struct_gt)
 UNION ALL
-(SELECT * FROM ref_struct_gt EXCEPT ALL SELECT * FROM actual)
+(SELECT * FROM ref_struct_gt EXCEPT SELECT * FROM actual)
 )
 SELECT COUNT(*) FROM differences;
 ----
@@ -363,9 +363,9 @@ SET datafusion.optimizer.enable_piecewise_merge_join = true;
 
 query I
 WITH actual AS (SELECT * FROM case_struct_ge), differences AS (
-(SELECT * FROM actual EXCEPT ALL SELECT * FROM ref_struct_ge)
+(SELECT * FROM actual EXCEPT SELECT * FROM ref_struct_ge)
 UNION ALL
-(SELECT * FROM ref_struct_ge EXCEPT ALL SELECT * FROM actual)
+(SELECT * FROM ref_struct_ge EXCEPT SELECT * FROM actual)
 )
 SELECT COUNT(*) FROM differences;
 ----
@@ -413,9 +413,9 @@ SET datafusion.optimizer.enable_piecewise_merge_join = true;
 
 query I
 WITH actual AS (SELECT * FROM case_nested_lt), differences AS (
-(SELECT * FROM actual EXCEPT ALL SELECT * FROM ref_nested_lt)
+(SELECT * FROM actual EXCEPT SELECT * FROM ref_nested_lt)
 UNION ALL
-(SELECT * FROM ref_nested_lt EXCEPT ALL SELECT * FROM actual)
+(SELECT * FROM ref_nested_lt EXCEPT SELECT * FROM actual)
 )
 SELECT COUNT(*) FROM differences;
 ----
@@ -453,9 +453,9 @@ SET datafusion.optimizer.enable_piecewise_merge_join = true;
 
 query I
 WITH actual AS (SELECT * FROM case_nested_le), differences AS (
-(SELECT * FROM actual EXCEPT ALL SELECT * FROM ref_nested_le)
+(SELECT * FROM actual EXCEPT SELECT * FROM ref_nested_le)
 UNION ALL
-(SELECT * FROM ref_nested_le EXCEPT ALL SELECT * FROM actual)
+(SELECT * FROM ref_nested_le EXCEPT SELECT * FROM actual)
 )
 SELECT COUNT(*) FROM differences;
 ----
@@ -493,9 +493,9 @@ SET datafusion.optimizer.enable_piecewise_merge_join = true;
 
 query I
 WITH actual AS (SELECT * FROM case_nested_gt), differences AS (
-(SELECT * FROM actual EXCEPT ALL SELECT * FROM ref_nested_gt)
+(SELECT * FROM actual EXCEPT SELECT * FROM ref_nested_gt)
 UNION ALL
-(SELECT * FROM ref_nested_gt EXCEPT ALL SELECT * FROM actual)
+(SELECT * FROM ref_nested_gt EXCEPT SELECT * FROM actual)
 )
 SELECT COUNT(*) FROM differences;
 ----
@@ -533,9 +533,9 @@ SET datafusion.optimizer.enable_piecewise_merge_join = true;
 
 query I
 WITH actual AS (SELECT * FROM case_nested_ge), differences AS (
-(SELECT * FROM actual EXCEPT ALL SELECT * FROM ref_nested_ge)
+(SELECT * FROM actual EXCEPT SELECT * FROM ref_nested_ge)
 UNION ALL
-(SELECT * FROM ref_nested_ge EXCEPT ALL SELECT * FROM actual)
+(SELECT * FROM ref_nested_ge EXCEPT SELECT * FROM actual)
 )
 SELECT COUNT(*) FROM differences;
 ----

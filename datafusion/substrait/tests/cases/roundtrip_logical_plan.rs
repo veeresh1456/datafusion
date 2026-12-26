@@ -1644,11 +1644,11 @@ async fn multiset_intersect_all_consume() -> Result<()> {
     let proto_plan =
         read_json("tests/testdata/test_plans/intersect_multiset_all.substrait.json");
 
-    assert_substrait_sql(
-        proto_plan,
-        "SELECT a FROM data INTERSECT ALL SELECT a FROM data2 INTERSECT ALL SELECT a FROM data2",
-    )
-    .await
+    let ctx = create_context().await?;
+    let data2 = ctx.sql("SELECT a FROM data2").await?;
+    let data = ctx.sql("SELECT a FROM data").await?;
+    let expected = data.intersect(data2.clone())?.intersect(data2)?;
+    assert_substrait_df(proto_plan, &ctx, expected).await
 }
 
 #[tokio::test]
@@ -1667,11 +1667,11 @@ async fn primary_except_all_consume() -> Result<()> {
     let proto_plan =
         read_json("tests/testdata/test_plans/minus_primary_all.substrait.json");
 
-    assert_substrait_sql(
-        proto_plan,
-        "SELECT a FROM data EXCEPT ALL SELECT a FROM data2 EXCEPT ALL SELECT a FROM data2",
-    )
-    .await
+    let ctx = create_context().await?;
+    let data2 = ctx.sql("SELECT a FROM data2").await?;
+    let data = ctx.sql("SELECT a FROM data").await?;
+    let expected = data.except(data2.clone())?.except(data2)?;
+    assert_substrait_df(proto_plan, &ctx, expected).await
 }
 
 #[tokio::test]
@@ -1792,12 +1792,16 @@ async fn self_referential_except() -> Result<()> {
 
 #[tokio::test]
 async fn self_referential_intersect_all() -> Result<()> {
-    // Test INTERSECT ALL with the same table on both sides
-    // INTERSECT ALL preserves duplicates and does not include DISTINCT
+    // Test DataFrame::intersect with the same table on both sides
+    // It preserves duplicates and does not include DISTINCT
     // Uses **LeftSemi** join (returns rows from left that exist in right)
     // The requalification ensures no duplicate field name errors
-    assert_expected_plan(
-        "SELECT a FROM data WHERE a > 0 INTERSECT ALL SELECT a FROM data WHERE a < 5",
+    let ctx = create_context().await?;
+    let left = ctx.sql("SELECT a FROM data WHERE a > 0").await?;
+    let right = ctx.sql("SELECT a FROM data WHERE a < 5").await?;
+    assert_expected_plan_of(
+        &ctx,
+        left.intersect(right)?,
         "LeftSemi Join: left.a = right.a\
         \n  SubqueryAlias: left\
         \n    Filter: data.a > Int64(0)\
@@ -1812,12 +1816,16 @@ async fn self_referential_intersect_all() -> Result<()> {
 
 #[tokio::test]
 async fn self_referential_except_all() -> Result<()> {
-    // Test EXCEPT ALL with the same table on both sides
-    // EXCEPT ALL preserves duplicates and does not include DISTINCT
+    // Test DataFrame::except with the same table on both sides
+    // It preserves duplicates and does not include DISTINCT
     // Uses **LeftAnti** join (returns rows from left that don't exist in right)
     // The requalification ensures no duplicate field name errors
-    assert_expected_plan(
-        "SELECT a FROM data WHERE a > 0 EXCEPT ALL SELECT a FROM data WHERE a < 5",
+    let ctx = create_context().await?;
+    let left = ctx.sql("SELECT a FROM data WHERE a > 0").await?;
+    let right = ctx.sql("SELECT a FROM data WHERE a < 5").await?;
+    assert_expected_plan_of(
+        &ctx,
+        left.except(right)?,
         "LeftAnti Join: left.a = right.a\
         \n  SubqueryAlias: left\
         \n    Filter: data.a > Int64(0)\
@@ -2906,8 +2914,17 @@ async fn assert_expected_plan(
 ) -> Result<()> {
     let ctx = create_context().await?;
     let df = ctx.sql(sql).await?;
+    assert_expected_plan_of(&ctx, df, expected_plan_str, assert_schema).await
+}
+
+async fn assert_expected_plan_of(
+    ctx: &SessionContext,
+    df: DataFrame,
+    expected_plan_str: &str,
+    assert_schema: bool,
+) -> Result<()> {
     let plan = df.into_optimized_plan()?;
-    let plan2 = substrait_roundtrip(&plan, &ctx).await?;
+    let plan2 = substrait_roundtrip(&plan, ctx).await?;
 
     if assert_schema {
         assert_eq!(plan.schema(), plan2.schema());
@@ -2931,8 +2948,16 @@ async fn generate_plan_from_substrait(substrait_plan: Plan) -> Result<LogicalPla
 
 async fn assert_substrait_sql(substrait_plan: Plan, sql: &str) -> Result<()> {
     let ctx = create_context().await?;
+    let expected = ctx.sql(sql).await?;
+    assert_substrait_df(substrait_plan, &ctx, expected).await
+}
 
-    let expected = ctx.sql(sql).await?.into_optimized_plan()?;
+async fn assert_substrait_df(
+    substrait_plan: Plan,
+    ctx: &SessionContext,
+    expected: DataFrame,
+) -> Result<()> {
+    let expected = expected.into_optimized_plan()?;
 
     let plan = from_substrait_plan(&ctx.state(), &substrait_plan).await?;
 

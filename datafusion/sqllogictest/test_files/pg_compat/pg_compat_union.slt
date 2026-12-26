@@ -67,7 +67,9 @@ SELECT * FROM (
 2
 5
 
-query I rowsort
+# PostgreSQL counts how often a row is on each side.
+skipif postgres
+query error DataFusion error: This feature is not implemented: EXCEPT ALL is not supported
 SELECT * FROM (
     SELECT c2
     FROM aggregate_test_100_by_sql t1
@@ -76,65 +78,6 @@ SELECT * FROM (
     FROM aggregate_test_100_by_sql t2
     WHERE c2 IN (3, 4)
 ) s
-----
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-1
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-2
-5
-5
-5
-5
-5
-5
-5
-5
-5
-5
-5
-5
-5
-5
 
 
 query I rowsort
@@ -151,7 +94,9 @@ SELECT * FROM (
 4
 
 
-query I rowsort
+# PostgreSQL counts how often a row is on each side.
+skipif postgres
+query error DataFusion error: This feature is not implemented: INTERSECT ALL is not supported
 SELECT * FROM (
     SELECT c2
     FROM aggregate_test_100_by_sql t1
@@ -160,49 +105,6 @@ SELECT * FROM (
     FROM aggregate_test_100_by_sql t2
     WHERE c2 IN (3, 4)
 ) s
-----
-3
-3
-3
-3
-3
-3
-3
-3
-3
-3
-3
-3
-3
-3
-3
-3
-3
-3
-3
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
-4
 
 
 query I

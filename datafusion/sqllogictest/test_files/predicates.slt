@@ -584,13 +584,8 @@ set datafusion.explain.logical_plan_only = false
 
 
 # async fn test_expect_all
-query IR
+query error DataFusion error: This feature is not implemented: EXCEPT ALL is not supported
 SELECT int_col, double_col FROM alltypes_plain where int_col > 0 EXCEPT ALL SELECT int_col, double_col FROM alltypes_plain where int_col < 1
-----
-1 10.1
-1 10.1
-1 10.1
-1 10.1
 
 # async fn test_expect_distinct
 query IR

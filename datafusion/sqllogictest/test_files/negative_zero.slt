@@ -192,11 +192,9 @@ SELECT 0.0 AS a INTERSECT SELECT -0.0;
 ----
 0
 
-# INTERSECT ALL with multiplicities min(1,1) = 1.
-query R rowsort
+# INTERSECT ALL is not supported.
+query error DataFusion error: This feature is not implemented: INTERSECT ALL is not supported
 SELECT 0.0 AS a INTERSECT ALL SELECT -0.0;
-----
-0
 
 # INTERSECT for Float32: same matching behavior.
 query R rowsort
@@ -227,10 +225,9 @@ EXCEPT
 SELECT arrow_cast(-0.0, 'Float32');
 ----
 
-# EXCEPT ALL with matching multiplicities: zero rows.
-query R rowsort
+# EXCEPT ALL is not supported.
+query error DataFusion error: This feature is not implemented: EXCEPT ALL is not supported
 SELECT 0.0 AS a EXCEPT ALL SELECT -0.0;
-----
 
 #####
 ## INNER JOIN ON equality with +0.0 / -0.0

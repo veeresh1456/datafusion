@@ -825,8 +825,8 @@ FROM table2
 ```
 
 `INTERSECT` returns rows that appear in both inputs. `EXCEPT` returns rows from
-the left input that do not appear in the right input. Both support `ALL` and
-`DISTINCT`.
+the left input that do not appear in the right input. Both support `DISTINCT`, but
+not `ALL`.
 
 ```sql
 SELECT a FROM table1
@@ -834,7 +834,7 @@ INTERSECT
 SELECT a FROM table2;
 
 SELECT a FROM table1
-EXCEPT ALL
+EXCEPT
 SELECT a FROM table2;
 ```
 
