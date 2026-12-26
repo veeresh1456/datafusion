@@ -2098,8 +2098,9 @@ pub fn requalify_sides_if_needed(
 
             // Same name - check if this would cause a conflict
             match (&l.relation, &r.relation) {
-                // Both qualified with same relation - duplicate qualified field
-                (Some(l_rel), Some(r_rel)) if l_rel == r_rel => {
+                // Both qualified with same relation - duplicate qualified field.
+                // `t` and `old.t` too: a lookup by `t.k` takes either.
+                (Some(l_rel), Some(r_rel)) if l_rel.resolved_eq(r_rel) => {
                     return Ok((
                         left.alias(TableReference::bare("left"))?,
                         right.alias(TableReference::bare("right"))?,
