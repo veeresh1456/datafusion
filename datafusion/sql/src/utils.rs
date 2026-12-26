@@ -14,7 +14,8 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::{
     Column, DFSchemaRef, Diagnostic, HashMap, HashSet, Result, ScalarValue,
-    assert_or_internal_err, exec_datafusion_err, exec_err, internal_err, plan_err,
+    TableReference, assert_or_internal_err, exec_datafusion_err, exec_err, internal_err,
+    plan_err,
 };
 use datafusion_expr::builder::get_struct_unnested_columns;
 use datafusion_expr::expr::{
@@ -68,15 +69,48 @@ pub(crate) fn rebase_expr(
     base_exprs: &[Expr],
     plan: &LogicalPlan,
 ) -> Result<Expr> {
+    // An expression `alias_same_names` gave a name is found by what it names.
+    let is_base = |base: &Expr, nested: &Expr| match base {
+        Expr::Alias(alias) => base == nested || *alias.expr == *nested,
+        base => base == nested,
+    };
     expr.clone()
         .transform_down(|nested_expr| {
-            if base_exprs.contains(&nested_expr) {
-                Ok(Transformed::yes(expr_as_column_expr(&nested_expr, plan)?))
-            } else {
-                Ok(Transformed::no(nested_expr))
+            match base_exprs.iter().find(|base| is_base(base, &nested_expr)) {
+                Some(base) => Ok(Transformed::yes(expr_as_column_expr(base, plan)?)),
+                None => Ok(Transformed::no(nested_expr)),
             }
         })
         .data()
+}
+
+/// Gives an expression the name of a different one before it, of `exprs` or in `names`,
+/// a name of its own, as the second of `GROUP BY v::int, v::text`: an expression's name
+/// leaves out its casts.
+pub(crate) fn alias_same_names(
+    exprs: Vec<Expr>,
+    names: &mut HashMap<(Option<TableReference>, String), Expr>,
+) -> Vec<Expr> {
+    exprs
+        .into_iter()
+        .map(|expr| {
+            if matches!(expr, Expr::GroupingSet(_)) {
+                return expr;
+            }
+            let (relation, name) = expr.qualified_name();
+            let mut own_name = (relation, name.clone());
+            let mut count = 0;
+            while names.get(&own_name).is_some_and(|other| *other != expr) {
+                count += 1;
+                own_name = (None, format!("{name}:{count}"));
+            }
+            names.insert(own_name.clone(), expr.clone());
+            match count {
+                0 => expr,
+                _ => expr.alias(own_name.1),
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

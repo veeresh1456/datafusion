@@ -50,7 +50,8 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion_common::cse::{NormalizeEq, Normalizeable};
 use datafusion_common::format::{ExplainAnalyzeCategories, ExplainFormat, MetricType};
 use datafusion_common::metadata::{
-    check_metadata_with_storage_equal, merge_metadata_for_union,
+    check_metadata_with_storage_equal, merge_metadata_for_union, written_name,
+    written_name_metadata,
 };
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeContainer, TreeNodeRecursion,
@@ -2895,9 +2896,11 @@ impl SubqueryAlias {
                         Expr::Column(Column::new(qualifier.cloned(), field.name()));
                     match alias {
                         None => column,
-                        Some(alias) => {
-                            Expr::Alias(Alias::new(column, qualifier.cloned(), alias))
-                        }
+                        Some(alias) => Expr::Alias(
+                            Alias::new(column, qualifier.cloned(), alias).with_metadata(
+                                Some(written_name_metadata(alias, written_name(field))),
+                            ),
+                        ),
                     }
                 })
                 .collect();
@@ -3722,6 +3725,7 @@ impl Union {
                 fields.extend(inputs.iter().map(|input| input.schema().field(i)));
                 let first_field = fields[0];
                 let base_name = first_field.name().to_string();
+                let mut written = None;
 
                 let data_type = if loose_types {
                     coerce_union_type(fields.iter().map(|field| field.as_ref()))
@@ -3748,15 +3752,22 @@ impl Union {
                 // Generate unique field name
                 let name = if let Some(count) = name_counts.get_mut(&base_name) {
                     *count += 1;
-                    format!("{base_name}_{count}")
+                    let name = format!("{base_name}_{count}");
+                    written =
+                        Some(written_name_metadata(&name, written_name(first_field)));
+                    name
                 } else {
                     name_counts.insert(base_name.clone(), 0);
                     base_name
                 };
 
                 let mut field = Field::new(&name, data_type, nullable);
-                let field_metadata =
-                    merge_metadata_for_union(fields.iter().map(|field| field.metadata()));
+                let field_metadata = merge_metadata_for_union(
+                    fields
+                        .iter()
+                        .map(|field| field.metadata())
+                        .chain(written.as_ref().map(|written| written.inner())),
+                );
                 field.set_metadata(field_metadata);
                 Ok((None, Arc::new(field)))
             })

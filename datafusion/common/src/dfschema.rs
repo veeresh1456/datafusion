@@ -12,6 +12,7 @@ use std::hash::Hash;
 use std::sync::{Arc, LazyLock};
 
 use crate::error::{_plan_err, _schema_err, DataFusionError, Result};
+use crate::metadata::written_name;
 use crate::{
     Column, FunctionalDependencies, SchemaError, TableReference, field_not_found,
     unqualified_field_not_found,
@@ -487,6 +488,30 @@ impl DFSchema {
             .filter(|(_, field)| field.name() == name)
             .map(|(qualifier, field)| Column::new(qualifier.cloned(), field.name()))
             .collect()
+    }
+
+    /// Errors if a query's `name` stands for two outputs of a subquery, of which this
+    /// schema has the later one under a name of its own, see
+    /// [`written_name`](crate::metadata::written_name). Without this check the name
+    /// would find the first one.
+    pub fn check_written_once(
+        &self,
+        qualifier: Option<&TableReference>,
+        name: &str,
+    ) -> Result<()> {
+        let repeated = self.iter().any(|(field_qualifier, field)| {
+            field.name() != name
+                && written_name(field) == name
+                && qualifier.is_none_or(|qualifier| {
+                    field_qualifier.is_some_and(|q| qualifier.resolved_eq(q))
+                })
+        });
+        if repeated {
+            return _schema_err!(SchemaError::AmbiguousReference {
+                field: Box::new(Column::new_unqualified(name))
+            });
+        }
+        Ok(())
     }
 
     /// Return all `Column`s for the schema

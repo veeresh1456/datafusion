@@ -11,19 +11,20 @@ use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use crate::query::to_order_by_exprs_with_select;
 use crate::utils::{
     CheckColumnsMustReferenceAggregatePurpose, CheckColumnsSatisfyExprsPurpose,
-    DedupedProjection, check_columns_satisfy_exprs, extract_aliases, rebase_expr,
-    references_volatile_alias, resolve_aliases_to_exprs, resolve_columns,
+    DedupedProjection, alias_same_names, check_columns_satisfy_exprs, extract_aliases,
+    rebase_expr, references_volatile_alias, resolve_aliases_to_exprs, resolve_columns,
     resolve_positions_to_exprs, rewrite_recursive_unnest_bottom_up,
     rewrite_recursive_unnests_bottom_up, substitute_top_level_alias,
     substitute_top_level_aliases_in_sorts,
 };
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::error::DataFusionErrorBuilder;
+use datafusion_common::metadata::{without_written_name, written_name};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, Result, not_impl_err,
-    plan_err,
+    Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, Result, SchemaError,
+    not_impl_err, plan_err, schema_err,
 };
 use datafusion_common::{NullHandling, RecursionUnnestOption, UnnestOptions};
 use datafusion_expr::ExprSchemable;
@@ -40,7 +41,7 @@ use datafusion_expr::utils::{
 };
 use datafusion_expr::{
     Aggregate, Expr, Filter, GroupingSet, LogicalPlan, LogicalPlanBuilder,
-    LogicalPlanBuilderOptions, Partitioning, SortExpr,
+    LogicalPlanBuilderOptions, Partitioning, Projection, SortExpr,
 };
 
 use indexmap::IndexMap;
@@ -50,6 +51,34 @@ use sqlparser::ast::{
     WindowSpec, WindowType,
 };
 use sqlparser::ast::{NamedWindowDefinition, Select, SelectItem, TableWithJoins};
+
+/// The schema of a `SELECT` list, in which an output has only its own name, not the one
+/// the query wrote where that is another's too.
+fn without_written_names(projected: &LogicalPlan) -> Result<DFSchema> {
+    let schema = projected.schema();
+    let fields = schema.fields().iter();
+    let LogicalPlan::Projection(Projection { expr, .. }) = projected else {
+        return Ok(schema.as_ref().clone());
+    };
+    let renamed = |field: &FieldRef, expr: &Expr| {
+        matches!(expr, Expr::Alias(_)) && written_name(field) != field.name()
+    };
+    if !fields.zip(expr).any(|(field, expr)| renamed(field, expr)) {
+        return Ok(schema.as_ref().clone());
+    }
+    let fields = schema
+        .iter()
+        .zip(expr)
+        .map(|((qualifier, field), expr)| {
+            let field = match renamed(field, expr) {
+                true => Arc::new(without_written_name(field)),
+                false => Arc::clone(field),
+            };
+            (qualifier.cloned(), field)
+        })
+        .collect();
+    DFSchema::new_with_metadata(fields, schema.metadata().clone())
+}
 
 /// Result of the `aggregate` function, containing the aggregate plan and
 /// rewritten expressions that reference the aggregate output columns.
@@ -138,20 +167,26 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             self.project(base_plan.clone(), select_exprs, set_expr_left_schema)?;
         let select_exprs = projected_plan.expressions();
 
-        let order_by =
+        let mut order_by =
             to_order_by_exprs_with_select(query_order_by, Some(&select_exprs))?;
+        for order_by_expr in &mut order_by {
+            self.name_output(&mut order_by_expr.expr, &projected_plan)?;
+        }
+        // A name inside an expression is an input column's, whatever the SELECT list
+        // has twice.
+        let output_schema = without_written_names(&projected_plan)?;
 
         // Place the fields of the base plan at the front so that when there are references
         // with the same name, the fields of the base plan will be searched first.
         // See https://github.com/apache/datafusion/issues/9162
         let mut combined_schema = base_plan.schema().as_ref().clone();
-        combined_schema.merge(projected_plan.schema());
+        combined_schema.merge(&output_schema);
 
         // Order-by expressions prioritize referencing columns from the select list,
         // then from the FROM clause.
         let order_by_rex = self.order_by_to_sort_expr(
             order_by,
-            projected_plan.schema().as_ref(),
+            &output_schema,
             planner_context,
             true,
             Some(base_plan.schema().as_ref()),
@@ -176,11 +211,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             Some(Distinct::On(exprs)) => std::mem::take(exprs),
             _ => Vec::new(),
         };
-        let mut on_expr_schema = projected_plan.schema().as_ref().clone();
+        let mut on_expr_schema = output_schema.clone();
         on_expr_schema.merge(base_plan.schema());
         let on_exprs_pre_aggr: Vec<Expr> = on_exprs_sql
             .into_iter()
-            .map(|e| {
+            .map(|mut e| {
+                self.name_output(&mut e, &projected_plan)?;
                 let expr =
                     self.sql_expr_to_logical_expr(e, &on_expr_schema, planner_context)?;
                 // PostgreSQL only substitutes an output alias when the whole
@@ -266,7 +302,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let group_by_exprs = if let GroupByExpr::Expressions(exprs, _) = select.group_by {
             exprs
                 .into_iter()
-                .map(|e| {
+                .map(|mut e| {
+                    if let SQLExpr::Identifier(ident) = &e {
+                        let name = self.ident_normalizer.normalize(ident.clone());
+                        if !base_plan.schema().has_column_with_unqualified_name(&name) {
+                            self.name_output(&mut e, &projected_plan)?;
+                        }
+                    }
                     // Aliases from the projection can conflict with same-named expressions in the input
                     let mut alias_map = alias_map.clone();
                     for f in base_plan.schema().fields() {
@@ -443,12 +485,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // All of the window expressions (deduplicated and rewritten to reference aggregates as
         // columns from input). Window functions may be sourced from the SELECT list, QUALIFY
         // expression, ORDER BY, or DISTINCT ON.
-        let window_func_exprs = find_window_exprs(
-            select_exprs_post_aggr
-                .iter()
-                .chain(qualify_expr_post_aggr.iter())
-                .chain(order_by_rex.iter().map(|s| &s.expr))
-                .chain(on_exprs_post_aggr.iter()),
+        let window_func_exprs = alias_same_names(
+            find_window_exprs(
+                select_exprs_post_aggr
+                    .iter()
+                    .chain(qualify_expr_post_aggr.iter())
+                    .chain(order_by_rex.iter().map(|s| &s.expr))
+                    .chain(on_exprs_post_aggr.iter()),
+            ),
+            &mut HashMap::new(),
         );
 
         // Process window functions after aggregation as they can reference
@@ -1270,6 +1315,37 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
     }
 
+    /// Finds the output of a `SELECT` list that a bare name in `ORDER BY` or
+    /// `DISTINCT ON` stands for, and writes the output's own name in its place where
+    /// [`written_name`] is another. Errors if the name is that of two outputs with
+    /// different expressions, as PostgreSQL does.
+    fn name_output(&self, expr: &mut SQLExpr, projected: &LogicalPlan) -> Result<()> {
+        let SQLExpr::Identifier(ident) = expr else {
+            return Ok(());
+        };
+        let name = self.ident_normalizer.normalize(ident.clone());
+        let LogicalPlan::Projection(Projection { expr, schema, .. }) = projected else {
+            return Ok(());
+        };
+        let mut outputs = schema
+            .fields()
+            .iter()
+            .zip(expr)
+            .filter(|(field, _)| written_name(field) == name);
+        let Some((field, first)) = outputs.next() else {
+            return Ok(());
+        };
+        if outputs.any(|(_, expr)| expr.clone().unalias() != first.clone().unalias()) {
+            return schema_err!(SchemaError::AmbiguousReference {
+                field: Box::new(Column::new_unqualified(name)),
+            });
+        }
+        if *field.name() != name {
+            *ident = Ident::with_quote('"', field.name());
+        }
+        Ok(())
+    }
+
     /// Wrap a plan in a projection
     pub(crate) fn project(
         &self,
@@ -1339,9 +1415,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // create the aggregate plan
         let options =
             LogicalPlanBuilderOptions::new().with_add_implicit_group_by_exprs(true);
+        // `GROUP BY v::int, v::text` and `sum(v), sum(v::float)` have one name for two outputs
+        let mut names = HashMap::new();
+        let group_by_exprs = alias_same_names(group_by_exprs.to_vec(), &mut names);
+        let aggr_exprs = alias_same_names(aggr_exprs.to_vec(), &mut names);
         let plan = LogicalPlanBuilder::from(input.clone())
             .with_options(options)
-            .aggregate(group_by_exprs.to_vec(), aggr_exprs.to_vec())?
+            .aggregate(group_by_exprs, aggr_exprs.clone())?
             .build()?;
         let group_by_exprs = if let LogicalPlan::Aggregate(agg) = &plan {
             &agg.group_expr
@@ -1374,7 +1454,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 _ => aggr_projection_exprs.push(expr.clone()),
             }
         }
-        aggr_projection_exprs.extend_from_slice(aggr_exprs);
+        aggr_projection_exprs.extend(aggr_exprs);
 
         // now attempt to resolve columns and replace with fully-qualified columns
         let aggr_projection_exprs = aggr_projection_exprs

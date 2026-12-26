@@ -4,6 +4,7 @@
 
 use crate::expr::reject_window_functions;
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use datafusion_common::metadata::written_name;
 use datafusion_common::{
     Column, HashMap, Result, not_impl_err, plan_datafusion_err, plan_err,
 };
@@ -151,6 +152,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                             })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                check_keys_written_once(&left, &right, &keys)?;
                 LogicalPlanBuilder::from(left)
                     .asof_join_using(right, keys, match_condition)?
                     .build()
@@ -214,21 +216,27 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
+                check_keys_written_once(&left, &right, &keys)?;
                 LogicalPlanBuilder::from(left)
                     .join_using(right, join_type, keys)?
                     .build()
             }
             JoinConstraint::Natural => {
-                let left_cols: HashSet<&String> =
-                    left.schema().fields().iter().map(|f| f.name()).collect();
+                let left_cols: HashSet<&str> = left
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| written_name(f))
+                    .collect();
                 let keys: Vec<Column> = right
                     .schema()
                     .fields()
                     .iter()
-                    .map(|f| f.name())
+                    .map(|f| written_name(f))
                     .filter(|f| left_cols.contains(f))
                     .map(Column::from_name)
                     .collect();
+                check_keys_written_once(&left, &right, &keys)?;
                 if keys.is_empty() {
                     self.parse_cross_join(left, right)
                 } else {
@@ -242,6 +250,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 .build(),
         }
     }
+}
+
+/// Errors if a `USING` or `NATURAL` join's key is the name of two columns of one side.
+fn check_keys_written_once(
+    left: &LogicalPlan,
+    right: &LogicalPlan,
+    keys: &[Column],
+) -> Result<()> {
+    keys.iter().try_for_each(|key| {
+        left.schema().check_written_once(None, &key.name)?;
+        right.schema().check_written_once(None, &key.name)
+    })
 }
 
 /// Returns `true` if the given [`TableFactor`] is lateral.

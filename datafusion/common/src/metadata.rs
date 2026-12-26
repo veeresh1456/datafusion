@@ -236,14 +236,13 @@ const WRITTEN_NAME_PREFIX: &str = "datafusion.written_name:";
 /// metadata when it gets another name, by `AS` or a column list, which is then the
 /// written one.
 pub fn written_name(field: &Field) -> &str {
-    // The key is built only for a field that has metadata at all.
-    if field.metadata().is_empty() {
-        return field.name();
-    }
     field
         .metadata()
-        .get(&format!("{WRITTEN_NAME_PREFIX}{}", field.name()))
-        .unwrap_or(field.name())
+        .iter()
+        .find(|(key, _)| {
+            key.strip_prefix(WRITTEN_NAME_PREFIX) == Some(field.name().as_str())
+        })
+        .map_or(field.name().as_str(), |(_, written)| written.as_str())
 }
 
 /// The metadata of a field called `name` that a query wrote as `written`, see
@@ -253,6 +252,13 @@ pub fn written_name_metadata(name: &str, written: &str) -> FieldMetadata {
         format!("{WRITTEN_NAME_PREFIX}{name}"),
         written.to_string(),
     )]))
+}
+
+/// `field` with no name but its own, see [`written_name`].
+pub fn without_written_name(field: &Field) -> Field {
+    let mut metadata = field.metadata().clone();
+    metadata.remove(&format!("{WRITTEN_NAME_PREFIX}{}", field.name()));
+    field.clone().with_metadata(metadata)
 }
 
 /// Literal metadata

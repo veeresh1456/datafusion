@@ -15,7 +15,9 @@ use crate::utils::{NamePreserver, merge_into_schema};
 use arrow::datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use arrow::temporal_conversions::SECONDS_IN_DAY;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::metadata::merge_metadata_for_union;
+use datafusion_common::metadata::{
+    merge_metadata_for_union, written_name, written_name_metadata,
+};
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
@@ -1745,24 +1747,32 @@ fn project_with_column_index(
     input: Arc<LogicalPlan>,
     schema: DFSchemaRef,
 ) -> Result<LogicalPlan> {
+    // A column the union named itself (`v_1`) keeps the name the query wrote for it.
+    let alias = |e: Expr, i: usize| {
+        let field = schema.field(i);
+        let written = Some(written_name(field))
+            .filter(|written| written != field.name())
+            .map(|written| written_name_metadata(field.name(), written));
+        e.alias_with_metadata(field.name(), written)
+    };
     let alias_expr = expr
         .into_iter()
         .enumerate()
         .map(|(i, e)| match e {
             Expr::Alias(Alias { ref name, .. }) if name != schema.field(i).name() => {
-                Ok(e.unalias().alias(schema.field(i).name()))
+                Ok(alias(e.unalias(), i))
             }
             Expr::Column(Column {
                 relation: _,
                 ref name,
                 spans: _,
-            }) if name != schema.field(i).name() => Ok(e.alias(schema.field(i).name())),
+            }) if name != schema.field(i).name() => Ok(alias(e, i)),
             Expr::Alias { .. } | Expr::Column { .. } => Ok(e),
             #[expect(deprecated)]
             Expr::Wildcard { .. } => {
                 plan_err!("Wildcard should be expanded before type coercion")
             }
-            _ => Ok(e.alias(schema.field(i).name())),
+            _ => Ok(alias(e, i)),
         })
         .collect::<Result<Vec<_>>>()?;
 

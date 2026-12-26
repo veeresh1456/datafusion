@@ -61,6 +61,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
 
             // Check for qualified field with unqualified name
+            schema.check_written_once(None, &normalize_ident)?;
             if let Ok((qualifier, _)) =
                 schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
             {
@@ -78,6 +79,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
             // Check the outer query schema
             for outer in planner_context.outer_schemas_iter() {
+                outer.check_written_once(None, &normalize_ident)?;
                 if let Ok((qualifier, field)) =
                     outer.qualified_field_with_unqualified_name(normalize_ident.as_str())
                 {
@@ -136,7 +138,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 .map(|id| self.ident_normalizer.normalize(id))
                 .collect::<Vec<_>>();
 
-            let search_result = search_dfschema(&ids, schema);
+            let search_result = search_dfschema(&ids, schema)?;
             match search_result {
                 // Found matching field with spare identifier(s) for nested field(s) in structure
                 Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
@@ -175,7 +177,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     } else {
                         // Check the outer_query_schema and try to find a match
                         for outer in planner_context.outer_schemas_iter() {
-                            let search_result = search_dfschema(&ids, outer);
+                            let search_result = search_dfschema(&ids, outer)?;
                             let result = match search_result {
                                 // Found matching field with spare identifier(s) for nested field(s) in structure
                                 Some((field, qualifier, nested_names))
@@ -297,17 +299,22 @@ fn form_identifier(idents: &[String]) -> Result<(Option<TableReference>, &String
 fn search_dfschema<'ids, 'schema>(
     ids: &'ids [String],
     schema: &'schema DFSchema,
-) -> Option<(
-    &'schema FieldRef,
-    Option<&'schema TableReference>,
-    &'ids [String],
-)> {
-    generate_schema_search_terms(ids).find_map(|(qualifier, column, nested_names)| {
-        let qualifier_and_field = schema
-            .qualified_field_with_name(qualifier.as_ref(), column)
-            .ok();
-        qualifier_and_field.map(|(qualifier, field)| (field, qualifier, nested_names))
-    })
+) -> Result<
+    Option<(
+        &'schema FieldRef,
+        Option<&'schema TableReference>,
+        &'ids [String],
+    )>,
+> {
+    for (qualifier, column, nested_names) in generate_schema_search_terms(ids) {
+        schema.check_written_once(qualifier.as_ref(), column)?;
+        if let Ok((qualifier, field)) =
+            schema.qualified_field_with_name(qualifier.as_ref(), column)
+        {
+            return Ok(Some((field, qualifier, nested_names)));
+        }
+    }
+    Ok(None)
 }
 
 // Possibilities we search with, in order from top to bottom for each len:
