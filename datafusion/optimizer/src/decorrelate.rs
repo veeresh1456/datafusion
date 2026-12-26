@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use crate::push_down_filter::lr_is_preserved;
 use crate::simplify_expressions::ExprSimplifier;
-use crate::utils::replace_qualified_name;
 
 use datafusion_common::nested_struct::is_injective_cast;
 use datafusion_common::tree_node::{
@@ -17,11 +16,12 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::utils::has_float_leaf;
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, HashMap, Result, ScalarValue, assert_or_internal_err,
-    plan_err,
+    Column, DFSchema, DFSchemaRef, HashMap, Result, ScalarValue, TableReference,
+    assert_or_internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::expr::{Alias, GroupingSet};
-use datafusion_expr::expr_rewriter::strip_outer_reference;
+use datafusion_expr::expr_rewriter::{replace_col, strip_outer_reference};
+use datafusion_expr::logical_plan::builder::unique_field_aliases;
 use datafusion_expr::logical_plan::{Join, JoinType};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::{collect_subquery_cols, conjunction, split_conjunction};
@@ -74,6 +74,10 @@ pub struct PullUpCorrelatedExpr {
     /// An `Aggregate` above stops the pull up when this is set. `f_up` visits
     /// the aggregate that sets it before any node above.
     pub pulled_up_scalar_agg: bool,
+    /// Whether the pull up added a correlated column to the `GROUP BY` of an
+    /// aggregate that had none. Unlike [`Self::pulled_up_scalar_agg`], an
+    /// uncorrelated aggregate visited after a correlated filter leaves it unset.
+    regrouped_scalar_agg: bool,
     /// Every correlated conjunct that a `Filter` of the subquery applies,
     /// before `remove_duplicated_filter` drops the ones that the `IN`
     /// predicate already covers. The outer references are kept, so that a
@@ -103,6 +107,10 @@ pub struct PullUpCorrelatedExpr {
     /// `f_down`'s `Limit` arm reads it: a `Limit` is only dropped from an
     /// `EXISTS` subquery when this holds for every node above it.
     depends_only_on_input_having_rows_above: Vec<bool>,
+    /// What the pull up had gathered outside each `SubqueryAlias` around the node
+    /// it is visiting, outermost first. Inside the alias it starts anew: the
+    /// tables there have names that mean other tables, or none, outside it.
+    outer_scopes: Vec<RelationScope>,
 }
 
 impl Default for PullUpCorrelatedExpr {
@@ -125,9 +133,11 @@ impl PullUpCorrelatedExpr {
             collected_count_expr_map: HashMap::new(),
             pull_up_having_expr: None,
             pulled_up_scalar_agg: false,
+            regrouped_scalar_agg: false,
             correlated_filters: Vec::new(),
             column_refs_above: Vec::new(),
             depends_only_on_input_having_rows_above: Vec::new(),
+            outer_scopes: Vec::new(),
         }
     }
 
@@ -192,6 +202,11 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
         self.column_refs_above.push(column_refs);
         self.depends_only_on_input_having_rows_above
             .push(depends_only_on_input_having_rows(&plan));
+        if matches!(plan, LogicalPlan::SubqueryAlias(_)) {
+            let mut outside = RelationScope::default();
+            self.swap_scope(&mut outside);
+            self.outer_scopes.push(outside);
+        }
 
         // This match is exhaustive on purpose. A correlated filter moves above
         // a node only when the node is known to keep the result the same. Add
@@ -411,7 +426,11 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 }
                 let (mut join_filters, subquery_filters) =
                     find_join_exprs(subquery_filter_exprs);
-                if let Some(in_predicate) = &self.in_predicate_opt {
+                // Inside an alias, a filter that reads like the `IN` predicate is on
+                // another table of that name.
+                if self.outer_scopes.is_empty()
+                    && let Some(in_predicate) = &self.in_predicate_opt
+                {
                     // in_predicate may be already included in the join filters, remove it from the join filters first.
                     join_filters = remove_duplicated_filter(join_filters, in_predicate)?;
                 }
@@ -518,7 +537,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 }
             }
             LogicalPlan::Projection(projection)
-                if self.in_predicate_opt.is_some() || !self.join_filters.is_empty() =>
+                if self.in_predicate_opt.is_some() || self.has_join_filters() =>
             {
                 let mut local_correlated_cols = BTreeSet::new();
                 collect_local_correlated_cols(
@@ -563,7 +582,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 Ok(Transformed::yes(new_plan))
             }
             LogicalPlan::Aggregate(aggregate)
-                if self.in_predicate_opt.is_some() || !self.join_filters.is_empty() =>
+                if self.in_predicate_opt.is_some() || self.has_join_filters() =>
             {
                 // A pulled up scalar aggregate below gives no row for unmatched
                 // outer rows, so this aggregate would see an empty input. Stop
@@ -665,6 +684,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 }
                 if aggregate.group_expr.is_empty() {
                     self.pulled_up_scalar_agg = true;
+                    self.regrouped_scalar_agg |= !local_correlated_cols.is_empty();
                 }
                 let new_plan = LogicalPlanBuilder::from((*aggregate.input).clone())
                     .aggregate(missing_exprs, aggregate.aggr_expr.to_vec())?
@@ -682,11 +702,31 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     &self.correlated_subquery_cols_map,
                     &mut local_correlated_cols,
                 );
-                let mut new_correlated_cols = BTreeSet::new();
-                for col in local_correlated_cols.iter() {
-                    new_correlated_cols
-                        .insert(Column::new(Some(alias.alias.clone()), col.name.clone()));
+                let input_map = self.collected_count_expr_map.remove(&*alias.input);
+                let mut inside = self.outer_scopes.pop().unwrap_or_default();
+                self.swap_scope(&mut inside);
+
+                // The filters leave the alias with the names it gives their columns.
+                let Some(renamed) = columns_under_alias(
+                    &local_correlated_cols,
+                    alias.input.schema(),
+                    &alias.alias,
+                ) else {
+                    self.can_pull_up = false;
+                    return Ok(Transformed::new(plan, false, TreeNodeRecursion::Stop));
+                };
+                for (filters, pulled_up) in [
+                    (inside.join_filters, &mut self.join_filters),
+                    (inside.correlated_filters, &mut self.correlated_filters),
+                ] {
+                    for filter in filters {
+                        let filter = rename_columns(filter, &renamed)?;
+                        if !pulled_up.contains(&filter) {
+                            pulled_up.push(filter);
+                        }
+                    }
                 }
+                let new_correlated_cols = renamed.into_values().collect::<BTreeSet<_>>();
 
                 let new_plan = if alias.input.schema().fields().len()
                     != alias.schema.fields().len()
@@ -700,10 +740,9 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
 
                 self.correlated_subquery_cols_map
                     .insert(new_plan.clone(), new_correlated_cols);
-                if let Some(input_map) = self.collected_count_expr_map.get(&*alias.input)
-                {
+                if let Some(input_map) = input_map {
                     self.collected_count_expr_map
-                        .insert(new_plan.clone(), input_map.clone());
+                        .insert(new_plan.clone(), input_map);
                 }
 
                 if new_plan != plan {
@@ -755,12 +794,54 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             // `f_down` checked that the pulled up filters do not read an
             // unnested column.
             LogicalPlan::Unnest(_) => self.pass_through_pulled_up_cols(plan),
+            LogicalPlan::Join(_) | LogicalPlan::AsOfJoin(_) => {
+                // A regrouped aggregate below gives no row for an outer row
+                // without a match, where the aggregate gave one. `IN` and the
+                // `EXISTS` retry run without count bug handling, so
+                // `collected_count_expr_map` can be empty here.
+                if self.regrouped_scalar_agg {
+                    self.can_pull_up = false;
+                }
+                self.pass_through_pulled_up_cols(plan)
+            }
             _ => Ok(Transformed::no(plan)),
         }
     }
 }
 
+/// What [`PullUpCorrelatedExpr`] gathers between two `SubqueryAlias` nodes: its
+/// fields of the same names.
+#[derive(Debug, Default)]
+struct RelationScope {
+    join_filters: Vec<Expr>,
+    correlated_filters: Vec<Expr>,
+    correlated_subquery_cols_map: HashMap<LogicalPlan, BTreeSet<Column>>,
+    collected_count_expr_map: HashMap<LogicalPlan, ExprResultMap>,
+}
+
 impl PullUpCorrelatedExpr {
+    fn swap_scope(&mut self, scope: &mut RelationScope) {
+        std::mem::swap(&mut self.join_filters, &mut scope.join_filters);
+        std::mem::swap(&mut self.correlated_filters, &mut scope.correlated_filters);
+        std::mem::swap(
+            &mut self.correlated_subquery_cols_map,
+            &mut scope.correlated_subquery_cols_map,
+        );
+        std::mem::swap(
+            &mut self.collected_count_expr_map,
+            &mut scope.collected_count_expr_map,
+        );
+    }
+
+    /// Whether a filter was pulled up so far, in any scope.
+    fn has_join_filters(&self) -> bool {
+        !self.join_filters.is_empty()
+            || self
+                .outer_scopes
+                .iter()
+                .any(|scope| !scope.join_filters.is_empty())
+    }
+
     /// Keeps the correlated expressions below `plan` where they are. The caller
     /// then keeps the subquery correlated.
     fn stop_pull_up(&mut self, plan: LogicalPlan) -> Transformed<LogicalPlan> {
@@ -773,8 +854,8 @@ impl PullUpCorrelatedExpr {
     ///
     /// The count bug handling of a Projection or a Filter above reads the
     /// values an aggregate below gives on an empty input. Those values do not
-    /// hold once a Window or an Unnest runs over the aggregate, so the pull up
-    /// stops in that case.
+    /// hold once a Window, an Unnest or a Join runs over the aggregate, so the
+    /// pull up stops in that case.
     fn pass_through_pulled_up_cols(
         &mut self,
         plan: LogicalPlan,
@@ -1200,25 +1281,78 @@ pub(crate) fn find_join_exprs(exprs: Vec<&Expr>) -> (Vec<Expr>, Vec<Expr>) {
     (joins, others)
 }
 
-/// Combines join filters and qualifies their inner columns with the subquery alias.
+/// The column that `col` of a plan with `schema` becomes once the plan is wrapped
+/// in a `SubqueryAlias` of `alias`, or `None` if the plan doesn't output `col`.
+///
+/// The alias drops the tables' names, and the later of two columns with one name
+/// becomes `k:1` (see [`unique_field_aliases`]). So the column is found by its
+/// place: by its bare name it may be another table's.
+///
+/// `schema` is that of the rewritten plan. The pull up may have put columns before
+/// those the query wrote.
+pub(crate) fn column_under_alias(
+    schema: &DFSchema,
+    alias: &TableReference,
+    col: &Column,
+) -> Option<Column> {
+    let place = match &col.relation {
+        Some(_) => schema.maybe_index_of_column(col)?,
+        // An unqualified lookup would take any table's column of the name.
+        None => schema.iter().position(|(qualifier, field)| {
+            qualifier.is_none() && field.name() == &col.name
+        })?,
+    };
+    let name = unique_field_aliases(schema.fields())
+        .swap_remove(place)
+        .unwrap_or_else(|| schema.field(place).name().clone());
+    Some(Column::new(Some(alias.clone()), name))
+}
+
+/// Each of `cols` with its [`column_under_alias`], or `None` if one has none.
+fn columns_under_alias<'a>(
+    cols: impl IntoIterator<Item = &'a Column>,
+    schema: &DFSchema,
+    alias: &TableReference,
+) -> Option<HashMap<&'a Column, Column>> {
+    cols.into_iter()
+        .map(|col| Some((col, column_under_alias(schema, alias, col)?)))
+        .collect()
+}
+
+fn rename_columns(expr: Expr, renamed: &HashMap<&Column, Column>) -> Result<Expr> {
+    replace_col(
+        expr,
+        &renamed.iter().map(|(from, to)| (*from, to)).collect(),
+    )
+}
+
+/// Combines join filters and gives their inner columns, those of
+/// `correlated_cols`, the names they have once the rewritten subquery, whose
+/// schema is `subquery_schema`, is wrapped in `subquery_alias`.
 ///
 /// Aliasing must precede stripping outer references so inner and outer columns
 /// with the same qualified name remain distinguishable.
 pub(crate) fn build_join_filter<'a>(
     join_filters: Vec<Expr>,
     correlated_cols: impl IntoIterator<Item = &'a Column>,
-    subquery_alias: &str,
+    subquery_schema: &DFSchema,
+    subquery_alias: &TableReference,
 ) -> Result<Option<Expr>> {
-    let correlated_cols = correlated_cols
-        .into_iter()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    conjunction(join_filters)
-        .map(|filter| {
-            replace_qualified_name(filter, &correlated_cols, subquery_alias)
-                .map(strip_outer_reference)
-        })
-        .transpose()
+    let Some(filter) = conjunction(join_filters) else {
+        return Ok(None);
+    };
+    let read = filter.column_refs();
+    let Some(renamed) = columns_under_alias(
+        correlated_cols.into_iter().filter(|col| read.contains(col)),
+        subquery_schema,
+        subquery_alias,
+    ) else {
+        return not_impl_err!(
+            "Unsupported correlated subquery: its output lacks a column of the condition {filter}"
+        );
+    };
+    rename_columns(filter.clone(), &renamed)
+        .map(|filter| Some(strip_outer_reference(filter)))
 }
 
 fn remove_duplicated_filter(
@@ -1407,7 +1541,8 @@ fn filter_exprs_evaluation_result_on_empty_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::DataType;
+    use arrow::datatypes::{DataType, Field, Metadata};
+    use datafusion_common::DataFusionError;
     use datafusion_expr::{col, out_ref_col};
 
     #[test]
@@ -1425,16 +1560,57 @@ mod tests {
 
     #[test]
     fn test_build_join_filter() -> Result<()> {
-        assert_eq!(build_join_filter(vec![], [], "sq")?, None);
+        let (schema, sq) = (two_tables()?, TableReference::bare("sq"));
+        assert_eq!(build_join_filter(vec![], [], &schema, &sq)?, None);
 
         let column = Column::from("t.a");
         let outer = out_ref_col(DataType::Int32, "t.a");
         let filters = vec![col("t.a").eq(outer.clone()), outer.gt(lit(1))];
 
         assert_eq!(
-            build_join_filter(filters, [&column, &column], "sq")?,
+            build_join_filter(filters, [&column, &column], &schema, &sq)?,
             Some(col("sq.a").eq(col("t.a")).and(col("t.a").gt(lit(1))))
         );
+        Ok(())
+    }
+
+    /// `t.a, u.a, u.b`, as `t` joined with `u` outputs them.
+    fn two_tables() -> Result<DFSchema> {
+        let field = |table: &str, name: &str| {
+            let field = Arc::new(Field::new(name, DataType::Int32, true));
+            (Some(TableReference::bare(table)), field)
+        };
+        DFSchema::new_with_metadata(
+            vec![field("t", "a"), field("u", "a"), field("u", "b")],
+            Metadata::default(),
+        )
+    }
+
+    // Of two tables with a column of one name, the condition on the second table
+    // must not be read on the first one's column.
+    #[test]
+    fn join_filter_keeps_the_table_of_a_column() -> Result<()> {
+        let (schema, sq) = (two_tables()?, TableReference::bare("sq"));
+        let outer = out_ref_col(DataType::Int32, "o.a");
+        let (first, second) = (Column::from("t.a"), Column::from("u.a"));
+        assert_eq!(
+            build_join_filter(
+                vec![col("t.a").eq(outer.clone()), col("u.a").eq(outer.clone())],
+                [&first, &second],
+                &schema,
+                &sq,
+            )?,
+            Some(
+                col("sq.a")
+                    .eq(col("o.a"))
+                    .and(Expr::Column(Column::new(Some("sq"), "a:1")).eq(col("o.a")))
+            )
+        );
+
+        let absent = Column::from("v.a");
+        let refused =
+            build_join_filter(vec![col("v.a").eq(outer)], [&absent], &schema, &sq);
+        assert!(matches!(refused, Err(DataFusionError::NotImplemented(_))));
         Ok(())
     }
 }

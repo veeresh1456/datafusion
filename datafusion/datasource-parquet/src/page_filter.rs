@@ -8,7 +8,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::metrics::ParquetFileMetrics;
-use crate::metadata::has_untrusted_min_max_order;
+use crate::metadata::{
+    has_untrusted_min_max_order, is_float_column, mask_maxes_below_nan, mask_nan_mins,
+};
 use crate::pruning::build_inverted_predicate;
 use crate::{ParquetAccessPlan, RowGroupAccess};
 
@@ -706,6 +708,8 @@ struct PagesPruningStatistics<'a> {
     page_index: &'a dyn PageIndexProvider,
     page_offsets: &'a Vec<PageLocation>,
     trusted_min_max: bool,
+    /// Whether each data page holds a NaN, if the file stores the column as a float
+    has_nan: Option<Vec<Option<bool>>>,
 }
 
 impl<'a> PagesPruningStatistics<'a> {
@@ -749,6 +753,21 @@ impl<'a> PagesPruningStatistics<'a> {
             file_metadata.column_orders().map(Vec::as_slice),
             parquet_column_index,
         );
+        let has_nan =
+            is_float_column(&file_metadata.schema_descr().column(parquet_column_index))
+                .then(|| {
+                    // Counts for another number of pages don't tell which page has one.
+                    page_index
+                        .column_index(row_group_index, parquet_column_index)
+                        .and_then(|index| index.nan_counts())
+                        .filter(|counts| counts.len() == page_offsets.len())
+                        .map_or_else(
+                            || vec![None; page_offsets.len()],
+                            |counts| {
+                                counts.iter().map(|count| Some(*count != 0)).collect()
+                            },
+                        )
+                });
 
         Some(Self {
             row_group_index,
@@ -757,6 +776,7 @@ impl<'a> PagesPruningStatistics<'a> {
             page_index,
             page_offsets,
             trusted_min_max,
+            has_nan,
         })
     }
 
@@ -790,7 +810,10 @@ impl PruningStatistics for PagesPruningStatistics<'_> {
             .converter
             .data_page_mins(self.page_index, [&self.row_group_index])
         {
-            Ok(min_values) => Some(min_values),
+            Ok(min_values) => match &self.has_nan {
+                Some(has_nan) => mask_nan_mins(&min_values, has_nan.iter().copied()),
+                None => Some(min_values),
+            },
             Err(e) => {
                 debug!("Error evaluating data page min values {e}");
                 None
@@ -806,7 +829,12 @@ impl PruningStatistics for PagesPruningStatistics<'_> {
             .converter
             .data_page_maxes(self.page_index, [&self.row_group_index])
         {
-            Ok(min_values) => Some(min_values),
+            Ok(max_values) => match &self.has_nan {
+                Some(has_nan) => {
+                    mask_maxes_below_nan(&max_values, has_nan.iter().copied())
+                }
+                None => Some(max_values),
+            },
             Err(e) => {
                 debug!("Error evaluating data page max values {e}");
                 None
@@ -857,7 +885,7 @@ impl PruningStatistics for PagesPruningStatistics<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::Int32Array;
+    use arrow::array::{Float64Array, Int32Array};
     use arrow::datatypes::{DataType, Field};
     use arrow::record_batch::RecordBatch;
     use bytes::Bytes;
@@ -965,6 +993,48 @@ mod tests {
                 expected_rows
             );
         }
+    }
+
+    // The page with a NaN holds a row for `f > 100`, though its maximum is 2.
+    #[test]
+    fn page_with_nan_is_kept() {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, false)]));
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(2)
+            .set_write_batch_size(2)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props)).unwrap();
+        let values = Float64Array::from(vec![1.0, 2.0, 2.0, f64::NAN, 1.0, 2.0]);
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)]).unwrap();
+        writer.write(&batch).unwrap();
+        let options =
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            Bytes::from(writer.into_inner().unwrap()),
+            options,
+        )
+        .unwrap();
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("f", 0)),
+            Operator::Gt,
+            lit(100.0f64),
+        ));
+        let result = PagePruningAccessPlanFilter::new(&expr, Arc::clone(&schema))
+            .prune_plan_with_page_index_and_metrics(
+                ParquetAccessPlan::new_all(1),
+                &schema,
+                reader.parquet_schema(),
+                reader.metadata(),
+                &ParquetFileMetrics::new(0, "test", &ExecutionPlanMetricsSet::new()),
+                None,
+            );
+        assert_eq!(
+            selected_row_count(&result.access_plan, reader.metadata().row_groups()),
+            2
+        );
     }
 
     #[test]

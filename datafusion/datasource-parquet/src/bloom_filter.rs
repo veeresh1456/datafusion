@@ -91,8 +91,9 @@ impl BloomFilterStatistics {
             | ScalarValue::LargeBinary(Some(v)) => sbbf.check(v),
             ScalarValue::FixedSizeBinary(_size, Some(v)) => sbbf.check(v),
             ScalarValue::Boolean(Some(v)) => sbbf.check(v),
-            ScalarValue::Float64(Some(v)) => sbbf.check(v),
-            ScalarValue::Float32(Some(v)) => sbbf.check(v),
+            // `0.0 = -0.0` and any NaN equals any other, but the filter holds bits.
+            ScalarValue::Float64(Some(v)) => *v == 0.0 || v.is_nan() || sbbf.check(v),
+            ScalarValue::Float32(Some(v)) => *v == 0.0 || v.is_nan() || sbbf.check(v),
             ScalarValue::Int64(Some(v)) => sbbf.check(v),
             ScalarValue::Int32(Some(v)) => sbbf.check(v),
             ScalarValue::UInt64(Some(v)) => sbbf.check(v),
@@ -255,6 +256,19 @@ mod tests {
             .with_file_schema(Arc::new(schema))
             .try_build(expr)
             .unwrap()
+    }
+
+    // `f = 0.0` must find a stored `-0.0`, and `f = 'NaN'` a NaN of other bits.
+    #[test]
+    fn bloom_filter_keeps_zeros_and_nans() {
+        let mut sbbf = Sbbf::new_with_ndv_fpp(10, 0.01).unwrap();
+        sbbf.insert(&-0.0f64);
+        let check = |value: f64| {
+            let value = ScalarValue::Float64(Some(value));
+            BloomFilterStatistics::check_scalar(&sbbf, &value, &Type::DOUBLE, 0)
+        };
+        assert!(check(0.0) && check(f64::NAN));
+        assert!(!check(5.0));
     }
 
     #[tokio::test]

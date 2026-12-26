@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::analyzer::type_coercion::TypeCoercionRewriter;
 use crate::decorrelate::{
-    PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+    PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter, column_under_alias,
 };
 use crate::extract_equijoin_predicate::split_eq_and_noneq_join_predicate;
 use crate::optimizer::ApplyOrder;
@@ -20,13 +20,12 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, NullEquality, Result, ScalarValue, assert_or_internal_err,
-    internal_datafusion_err, internal_err, not_impl_err, plan_err,
+    Column, DFSchema, NullEquality, Result, ScalarValue, TableReference,
+    assert_or_internal_err, internal_datafusion_err, internal_err, not_impl_err,
+    plan_err,
 };
 use datafusion_expr::expr::{Exists, InSubquery, in_subquery_tuple_values};
-use datafusion_expr::expr_rewriter::{
-    create_col_from_scalar_expr, strip_outer_reference,
-};
+use datafusion_expr::expr_rewriter::strip_outer_reference;
 use datafusion_expr::logical_plan::{JoinType, Subquery};
 use datafusion_expr::utils::{conjunction, expr_to_columns, split_conjunction_owned};
 use datafusion_expr::{
@@ -878,13 +877,16 @@ fn build_join(
         }
     }
 
+    let inner_schema = Arc::clone(new_plan.schema());
+    let alias_ref = TableReference::bare(alias);
     let sub_query_alias = LogicalPlanBuilder::from(new_plan)
         .alias(alias.to_string())?
         .build()?;
     let join_filter_opt = build_join_filter(
         pull_up.join_filters,
         pull_up.correlated_subquery_cols_map.values().flatten(),
-        alias,
+        &inner_schema,
+        &alias_ref,
     )?;
 
     if let Some(expr_map) = count_bug_compensation
@@ -932,8 +934,15 @@ fn build_join(
                     } else {
                         subquery_output_expr(subquery, i)?
                     };
+                    // `SELECT one.k, two.k` has two outputs of one bare name.
+                    let output = Column::from(subquery.schema().qualified_field(i));
                     let right_col =
-                        create_col_from_scalar_expr(&output_expr, alias.to_string())?;
+                        column_under_alias(&inner_schema, &alias_ref, &output)
+                            .ok_or_else(|| {
+                                internal_datafusion_err!(
+                                    "the subquery lost its output {output}"
+                                )
+                            })?;
                     Ok(InValue {
                         value: value.clone(),
                         subquery_column: Expr::Column(right_col),

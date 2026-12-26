@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use crate::decorrelate::{PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR};
+use crate::decorrelate::{
+    PullUpCorrelatedExpr, UN_MATCHED_ROW_INDICATOR, build_join_filter,
+};
 use crate::optimizer::ApplyOrder;
 use crate::utils::evaluates_to_null;
 use crate::{OptimizerConfig, OptimizerRule};
@@ -16,7 +18,7 @@ use datafusion_expr::{Expr, Join, expr};
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
-use datafusion_common::{Column, DFSchema, Result, ScalarValue, TableReference};
+use datafusion_common::{Column, Result, ScalarValue, TableReference};
 use datafusion_expr::logical_plan::{JoinType, Subquery};
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, SubqueryAlias};
@@ -103,11 +105,6 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
 
-    // The correlation predicates (extracted from the subquery's WHERE) become
-    // the rewritten join's ON clause. See below for discussion of how the
-    // user's original ON clause is handled.
-    let correlation_filter = conjunction(pull_up.join_filters);
-
     // Look up each aggregate's default value on empty input (e.g., COUNT → 0,
     // SUM → NULL). This must happen before wrapping in SubqueryAlias, because
     // the map is keyed by LogicalPlan and wrapping changes the plan.
@@ -117,27 +114,29 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
         .cloned();
 
     // Re-wrap in SubqueryAlias if the original had one, preserving the alias name.
-    // The SubqueryAlias re-qualifies all columns with the alias, so we must also
-    // rewrite column references in both the correlation and ON-clause filters.
-    let (right_plan, correlation_filter, original_join_filter) =
-        if let Some(ref alias) = alias {
-            let inner_schema = Arc::clone(rewritten_subquery.schema());
-            let right = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
-                Arc::new(rewritten_subquery),
-                alias.clone(),
-            )?);
-            let corr = correlation_filter
-                .map(|f| requalify_filter(f, &inner_schema, alias))
-                .transpose()?;
-            let on = original_join_filter
-                .map(|f| requalify_filter(f, &inner_schema, alias))
-                .transpose()?;
-            (right, corr, on)
-        } else {
-            (rewritten_subquery, correlation_filter, original_join_filter)
-        };
-
-    let correlation_filter = correlation_filter.map(strip_outer_reference);
+    // The correlation predicates (extracted from the subquery's WHERE) become
+    // the rewritten join's ON clause. They name the columns inside the alias, so
+    // we must give them the names outside it. The user's ON clause was written
+    // outside: its `o.id` is the outer query's `o`, even if the subquery reads an
+    // `o` too. See below for how it is handled.
+    let (right_plan, correlation_filter) = if let Some(ref alias) = alias {
+        let inner_schema = Arc::clone(rewritten_subquery.schema());
+        let right = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+            Arc::new(rewritten_subquery),
+            alias.clone(),
+        )?);
+        let correlation_filter = build_join_filter(
+            pull_up.join_filters,
+            pull_up.correlated_subquery_cols_map.values().flatten(),
+            &inner_schema,
+            alias,
+        )?;
+        (right, correlation_filter)
+    } else {
+        let correlation_filter =
+            conjunction(pull_up.join_filters).map(strip_outer_reference);
+        (rewritten_subquery, correlation_filter)
+    };
 
     // For LEFT lateral joins, verify that all column references in the
     // correlation filter are resolvable within the join's left and right
@@ -330,30 +329,4 @@ fn extract_lateral_subquery(
         }
         _ => None,
     }
-}
-
-/// Rewrite column references in a join filter expression so that columns
-/// belonging to the inner (right) side use the SubqueryAlias qualifier.
-///
-/// The `PullUpCorrelatedExpr` pass extracts join filters with the inner
-/// columns qualified by their original table names (e.g., `t2.t1_id`).
-/// When the inner plan is wrapped in a `SubqueryAlias("sub")`, those
-/// columns are re-qualified as `sub.t1_id`. This function applies the
-/// same requalification to the filter so it matches the aliased schema.
-fn requalify_filter(
-    filter: Expr,
-    inner_schema: &DFSchema,
-    alias: &TableReference,
-) -> Result<Expr> {
-    filter
-        .transform(|expr| {
-            if let Expr::Column(col) = &expr
-                && inner_schema.has_column(col)
-            {
-                let new_col = Column::new(Some(alias.clone()), col.name.clone());
-                return Ok(Transformed::yes(Expr::Column(new_col)));
-            }
-            Ok(Transformed::no(expr))
-        })
-        .data()
 }

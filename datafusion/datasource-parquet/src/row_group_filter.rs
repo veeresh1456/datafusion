@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use super::{ParquetAccessPlan, ParquetFileMetrics, RowGroupAccess};
 use crate::bloom_filter::BloomFilterStatistics;
-use crate::metadata::{has_untrusted_byte_array_stats, has_untrusted_min_max_order};
+use crate::metadata::{
+    has_untrusted_byte_array_stats, has_untrusted_min_max_order, is_float_column,
+    mask_maxes_below_nan, mask_nan_mins,
+};
 use crate::pruning::build_inverted_predicate;
 use arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow::compute::nullif;
@@ -563,18 +566,37 @@ impl<'a> RowGroupPruningStatistics<'a> {
         }));
         nullif(values.as_ref(), &mask).ok()
     }
+
+    /// Whether each row group holds a NaN, if the file stores the column as a float.
+    fn has_nan(
+        &self,
+        parquet_index: Option<usize>,
+    ) -> Option<impl Iterator<Item = Option<bool>> + '_> {
+        let index = parquet_index
+            .filter(|index| is_float_column(&self.parquet_schema.column(*index)))?;
+        Some(self.metadata_iter().map(move |group| {
+            let count = group.column(index).statistics()?.nan_count_opt()?;
+            Some(count > 0)
+        }))
+    }
 }
 
 impl PruningStatistics for RowGroupPruningStatistics<'_> {
     fn min_values(&self, column: &Column) -> Option<ArrayRef> {
         let converter = self.min_max_statistics_converter(column)?;
-        let values = converter.row_group_mins(self.metadata_iter()).ok()?;
+        let mut values = converter.row_group_mins(self.metadata_iter()).ok()?;
+        if let Some(has_nan) = self.has_nan(converter.parquet_column_index()) {
+            values = mask_nan_mins(&values, has_nan)?;
+        }
         self.mask_untrusted_byte_array_stats(converter.parquet_column_index(), values)
     }
 
     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
         let converter = self.min_max_statistics_converter(column)?;
-        let values = converter.row_group_maxes(self.metadata_iter()).ok()?;
+        let mut values = converter.row_group_maxes(self.metadata_iter()).ok()?;
+        if let Some(has_nan) = self.has_nan(converter.parquet_column_index()) {
+            values = mask_maxes_below_nan(&values, has_nan)?;
+        }
         self.mask_untrusted_byte_array_stats(converter.parquet_column_index(), values)
     }
 
@@ -630,6 +652,7 @@ mod tests {
     use parquet::bloom_filter::Sbbf;
     use parquet::data_type::{ByteArray, FixedLenByteArray};
     use parquet::file::metadata::ColumnChunkMetaData;
+    use parquet::file::statistics::ValueStatistics;
     use parquet::{
         basic::Type as PhysicalType, file::statistics::Statistics as ParquetStatistics,
         schema::types::SchemaDescPtr,
@@ -918,6 +941,84 @@ mod tests {
 
         assert_eq!(row_groups.access_plan.row_group_indexes(), vec![0, 1, 2]);
         assert_eq!(row_groups.is_fully_matched(), &vec![false, true, false]);
+    }
+
+    // A NaN is greater than every number and missing from the bounds, so a group
+    // that may hold one is never left out for `f > x`, nor taken whole for `f <= x`.
+    #[test]
+    fn row_group_pruning_of_floats_with_nan() {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
+        let schema_descr = get_test_schema_descr(vec![PrimitiveTypeField::new(
+            "f",
+            PhysicalType::DOUBLE,
+        )]);
+        let groups = [
+            (1.0, 2.0, None),
+            (1.0, 2.0, Some(0)),
+            (1.0, 2.0, Some(1)),
+            (f64::NAN, f64::NAN, None),
+            (f64::NAN, f64::NAN, Some(1000)),
+        ]
+        .map(|(min, max, nan_count)| {
+            let stats = ValueStatistics::new(Some(min), Some(max), None, Some(0), false)
+                .with_nan_count(nan_count);
+            get_row_group_meta_data(&schema_descr, vec![ParquetStatistics::Double(stats)])
+        });
+
+        for (expr, kept, fully_matched) in [
+            (col("f").gt(lit(100.0)), vec![0, 2, 3, 4], vec![]),
+            (col("f").lt(lit(0.0)), vec![3], vec![]),
+            (col("f").lt_eq(lit(100.0)), vec![0, 1, 2, 3], vec![1]),
+        ] {
+            let predicate = build_test_pruning_predicate(
+                logical2physical(&expr, &schema),
+                Arc::clone(&schema),
+            );
+            let mut filter =
+                RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(groups.len()));
+            filter.prune_by_statistics(
+                &schema,
+                &schema_descr,
+                &groups,
+                &predicate,
+                &parquet_file_metrics(),
+            );
+            let matched = (0..groups.len())
+                .filter(|group| filter.is_fully_matched()[*group])
+                .collect::<Vec<_>>();
+            assert_eq!(matched, fully_matched, "{expr}");
+            assert_eq!(filter.build().row_group_indexes(), kept, "{expr}");
+        }
+    }
+
+    // A Float16 is stored as fixed bytes and has the same missing NaN.
+    #[test]
+    fn float16_maximum_needs_a_nan_count() {
+        let schema = Schema::new(vec![Field::new("f", DataType::Float16, true)]);
+        let schema_descr = get_test_schema_descr(vec![
+            PrimitiveTypeField::new("f", PhysicalType::FIXED_LEN_BYTE_ARRAY)
+                .with_logical_type(LogicalType::Float16)
+                .with_byte_len(2),
+        ]);
+        let groups = [None, Some(0)].map(|nan_count| {
+            let one = FixedLenByteArray::from(vec![0x00, 0x3C]);
+            let stats =
+                ValueStatistics::new(Some(one.clone()), Some(one), None, Some(0), false)
+                    .with_nan_count(nan_count);
+            get_row_group_meta_data(
+                &schema_descr,
+                vec![ParquetStatistics::FixedLenByteArray(stats)],
+            )
+        });
+        let statistics = RowGroupPruningStatistics {
+            parquet_schema: &schema_descr,
+            column_orders: None,
+            row_group_metadatas: groups.iter().collect(),
+            arrow_schema: &schema,
+        };
+        let maxes = statistics.max_values(&Column::from_name("f")).unwrap();
+        assert!(maxes.is_null(0) && maxes.is_valid(1));
     }
 
     #[test]

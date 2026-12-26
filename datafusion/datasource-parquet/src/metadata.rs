@@ -8,10 +8,12 @@
 use crate::file_format::ObjectStoreFetch;
 use crate::leaf_resolver::LeafResolver;
 use crate::{Int96Coercer, apply_file_schema_type_coercions};
-use arrow::array::{Array, ArrayRef, BooleanArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use arrow::compute::kernels::cmp::eq;
-use arrow::compute::{and, sum};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::compute::{and, nullif, sum};
+use arrow::datatypes::{
+    DataType, Field, Float16Type, Float32Type, Float64Type, Schema, SchemaRef, TimeUnit,
+};
 use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
@@ -31,7 +33,7 @@ use object_store::{ObjectMeta, ObjectStore};
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::parquet_to_arrow_schema;
-use parquet::basic::{ColumnOrder, SortOrder, Type as PhysicalType};
+use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as PhysicalType};
 use parquet::file::metadata::{
     PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
     RowGroupMetaData, SortingColumn,
@@ -104,6 +106,52 @@ pub(crate) fn has_untrusted_byte_array_stats<'a>(
                     })
                 }))
     })
+}
+
+/// Whether the file stores the column as a float, whatever Arrow type it is read
+/// as. A Float16 is stored as fixed bytes.
+pub(crate) fn is_float_column(column: &ColumnDescriptor) -> bool {
+    matches!(
+        column.physical_type(),
+        PhysicalType::FLOAT | PhysicalType::DOUBLE
+    ) || column.logical_type_ref() == Some(&LogicalType::Float16)
+}
+
+/// Nulls the maximums of a float column that a NaN may exceed.
+///
+/// A comparison takes NaN as greater than every number, but a writer leaves NaN
+/// out of the bounds. `has_nan` says for each container whether it holds one,
+/// `None` if the file doesn't tell.
+pub(crate) fn mask_maxes_below_nan(
+    values: &ArrayRef,
+    has_nan: impl IntoIterator<Item = Option<bool>>,
+) -> Option<ArrayRef> {
+    let mask = has_nan
+        .into_iter()
+        .map(|has_nan| Some(has_nan != Some(false)))
+        .collect::<BooleanArray>();
+    nullif(values.as_ref(), &mask).ok()
+}
+
+/// Nulls the minimums of a float column that are NaN, unless the file counts its
+/// NaNs: then every value is one. A writer that doesn't count them may have put a
+/// NaN there beside smaller values.
+pub(crate) fn mask_nan_mins(
+    values: &ArrayRef,
+    has_nan: impl IntoIterator<Item = Option<bool>>,
+) -> Option<ArrayRef> {
+    let is_nan = |row| match values.data_type() {
+        DataType::Float16 => values.as_primitive::<Float16Type>().value(row).is_nan(),
+        DataType::Float32 => values.as_primitive::<Float32Type>().value(row).is_nan(),
+        DataType::Float64 => values.as_primitive::<Float64Type>().value(row).is_nan(),
+        _ => true,
+    };
+    let mask = has_nan
+        .into_iter()
+        .zip(0..values.len())
+        .map(|(has_nan, row)| Some(has_nan.is_none() && is_nan(row)))
+        .collect::<BooleanArray>();
+    nullif(values.as_ref(), &mask).ok()
 }
 
 /// Handles fetching Parquet file schema, metadata and statistics
