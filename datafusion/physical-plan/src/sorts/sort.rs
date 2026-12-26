@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
 
+use crate::coalesce::MAX_BATCH_BYTES;
 use crate::execution_plan::{
     Boundedness, CardinalityEffect, EmissionType, has_same_children_properties,
     replace_children_if_necessary,
@@ -260,6 +261,11 @@ pub(crate) struct ExternalSorter {
     expr: LexOrdering,
     /// The target number of rows for output batches
     batch_size: usize,
+    /// Output batches also end once their rows take about this many bytes.
+    /// `None` if the sorted runs keep referencing input buffers (see
+    /// [`sorted_copy_keeps_buffers`]): smaller batches would each hold, and be
+    /// charged for, all of them.
+    max_batch_bytes: Option<usize>,
     /// If the in size of buffered memory batches is below this size,
     /// the data will be concatenated and sorted in place rather than
     /// sort/merged.
@@ -381,6 +387,7 @@ impl ExternalSorter {
 
         Ok(Self {
             schema,
+            max_batch_bytes: in_mem_batches_counter.is_some().then_some(MAX_BATCH_BYTES),
             in_mem_batches: vec![],
             in_mem_batches_counter,
             in_progress_spill_file: None,
@@ -499,6 +506,7 @@ impl ExternalSorter {
                 .with_expressions(&self.expr.clone())
                 .with_metrics(self.metrics.baseline.clone())
                 .with_batch_size(self.batch_size)
+                .with_max_batch_bytes(self.max_batch_bytes)
                 .with_fetch(None)
                 .with_reservation(self.merge_reservation.take())
                 .with_merge_pool(Arc::clone(&self.merge_pool))
@@ -873,6 +881,7 @@ impl ExternalSorter {
                 self.metrics.baseline.intermediate()
             })
             .with_batch_size(self.batch_size)
+            .with_max_batch_bytes(self.max_batch_bytes)
             .with_fetch(None)
             .with_reservation(self.merge_reservation.new_empty())
             .build()
@@ -1130,6 +1139,7 @@ impl ExternalSorter {
 
         let expressions = self.expr.clone();
         let batch_size = self.batch_size;
+        let max_batch_bytes = self.max_batch_bytes;
         let merge_pool = Arc::clone(&self.merge_pool);
         let pool = Arc::clone(&self.runtime.memory_pool);
         let elapsed_compute = self.metrics.baseline.elapsed_compute().clone();
@@ -1143,7 +1153,12 @@ impl ExternalSorter {
             let schema = batch.schema();
 
             // Sort the batch immediately and get all output batches
-            let sorted_batches = sort_batch_chunked(&batch, &expressions, batch_size)?;
+            let mut sorted =
+                IncrementalSortIterator::new(batch.clone(), expressions, batch_size);
+            if let Some(max_batch_bytes) = max_batch_bytes {
+                sorted = sorted.with_max_batch_bytes(max_batch_bytes);
+            }
+            let sorted_batches = sorted.collect::<Result<Vec<_>>>()?;
 
             // Chunked output can retain shared buffers in every batch and
             // exceed the input estimate. Borrow only already-reserved spill
@@ -2824,6 +2839,37 @@ mod tests {
         let mut expected = (0..1024).chain(1008..1024).collect::<Vec<i32>>();
         expected.sort_unstable();
         assert_eq!(values, expected);
+        Ok(())
+    }
+
+    /// 24 rows of 1 MiB leave a sort in batches of at most about 10 MiB, sorted
+    /// as one run or merged from three.
+    #[tokio::test]
+    async fn long_rows_are_sorted_into_batches_of_about_10_mib() -> Result<()> {
+        let batch = |keys: std::ops::Range<i32>| {
+            let texts = keys.clone().map(|_| "x".repeat(1 << 20));
+            let texts: ArrayRef = Arc::new(StringArray::from_iter_values(texts));
+            let keys: ArrayRef = Arc::new(Int32Array::from_iter_values(keys.rev()));
+            RecordBatch::try_from_iter([("k", keys), ("t", texts)])
+        };
+        for batches in [
+            vec![batch(0..24)?],
+            vec![batch(0..8)?, batch(8..16)?, batch(16..24)?],
+        ] {
+            let schema = batches[0].schema();
+            let order = [PhysicalSortExpr::new_default(col("k", &schema)?)].into();
+            let input = TestMemoryExec::try_new_exec(&[batches], schema, None)?;
+            let sort = Arc::new(SortExec::new(order, input));
+            let output = collect(sort, Arc::new(TaskContext::default())).await?;
+
+            let keys = output.iter().flat_map(|batch| {
+                let keys = batch.column(0).as_primitive::<Int32Type>();
+                keys.values().to_vec()
+            });
+            assert_eq!(keys.collect::<Vec<_>>(), (0..24).collect::<Vec<_>>());
+            let rows: Vec<_> = output.iter().map(RecordBatch::num_rows).collect();
+            assert!(rows.iter().all(|&rows| rows <= 11), "{rows:?}");
+        }
         Ok(())
     }
 

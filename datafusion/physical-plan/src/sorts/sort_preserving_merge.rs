@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use crate::coalesce::MAX_BATCH_BYTES;
 use crate::common::spawn_buffered;
 use crate::execution_plan::LimitBehavior;
 use crate::limit::LimitStream;
@@ -375,6 +376,9 @@ impl ExecutionPlan for SortPreservingMergeExec {
                     .with_expressions(&self.expr)
                     .with_metrics(BaselineMetrics::new(&self.metrics, partition))
                     .with_batch_size(context.session_config().batch_size())
+                    // Rows with long values, as `string_agg` makes them, come in
+                    // small input batches, and 8,192 of them can be gigabytes
+                    .with_max_batch_bytes(Some(MAX_BATCH_BYTES))
                     .with_fetch(self.fetch)
                     .with_reservation(reservation)
                     .with_round_robin_tie_breaker(self.enable_round_robin_repartition)
@@ -863,11 +867,11 @@ mod tests {
     use crate::{collect, common};
 
     use arrow::array::{
-        ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray,
+        ArrayRef, AsArray, Int32Array, Int64Array, RecordBatch, StringArray,
         TimestampNanosecondArray,
     };
     use arrow::compute::SortOptions;
-    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
     use datafusion_common::stats::Precision;
     use datafusion_common::test_util::batches_to_string;
     use datafusion_common::{ColumnStatistics, assert_batches_eq, exec_err};
@@ -883,6 +887,72 @@ mod tests {
     use futures::{FutureExt, Stream, StreamExt};
     use insta::assert_snapshot;
     use tokio::time::timeout;
+
+    /// Merges `inputs`, sorted by their column `k`, and returns the rows and the
+    /// bytes of the texts of each output batch, whose keys must be `keys`.
+    async fn merge_texts(
+        inputs: [Vec<RecordBatch>; 2],
+        batch_size: usize,
+        keys: Vec<i32>,
+    ) -> Result<Vec<(usize, usize)>> {
+        let schema = inputs[0][0].schema();
+        let sort = [PhysicalSortExpr::new_default(col("k", &schema)?)].into();
+        let input = TestMemoryExec::try_new_exec(&inputs, schema, None)?;
+        let merge = Arc::new(SortPreservingMergeExec::new(sort, input));
+        let config = SessionConfig::new().with_batch_size(batch_size);
+        let context = Arc::new(TaskContext::default().with_session_config(config));
+        let batches = collect(merge, context).await?;
+
+        let merged = batches.iter().flat_map(|batch| {
+            let keys = batch.column(0).as_primitive::<Int32Type>();
+            keys.values().to_vec()
+        });
+        assert_eq!(merged.collect::<Vec<_>>(), keys);
+        let sizes = batches.iter().map(|batch| {
+            let texts = batch.column(1).as_string::<i32>();
+            let bytes: usize = texts.iter().flatten().map(str::len).sum();
+            (batch.num_rows(), bytes)
+        });
+        Ok(sizes.collect())
+    }
+
+    /// A row for each key, with a text of `bytes` bytes.
+    fn texts(keys: impl Iterator<Item = i32> + Clone, bytes: usize) -> RecordBatch {
+        let texts = keys.clone().map(|_| "x".repeat(bytes));
+        let texts: ArrayRef = Arc::new(StringArray::from_iter_values(texts));
+        let keys: ArrayRef = Arc::new(Int32Array::from_iter_values(keys));
+        RecordBatch::try_from_iter([("k", keys), ("t", texts)]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn long_rows_are_merged_into_batches_of_about_10_mib() -> Result<()> {
+        // 24 rows of 1 MiB, one a batch
+        let input = |first: i32| {
+            (0..12).map(move |i| texts([first + 2 * i].into_iter(), 1 << 20))
+        };
+        let inputs = [input(0).collect(), input(1).collect()];
+        let sizes = merge_texts(inputs, 8192, (0..24).collect()).await?;
+        assert!(sizes.len() >= 3, "{sizes:?}");
+        assert!(
+            sizes.iter().all(|(_, bytes)| *bytes <= 11 << 20),
+            "{sizes:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slices_of_one_batch_are_merged_by_their_own_rows_bytes() -> Result<()> {
+        // 2 x 2048 rows of 4 KiB, in slices of 16 that each hold 8 MiB. 1024 rows
+        // are 4 MiB, so no output batch is cut.
+        let input = |first: i32| {
+            let whole = texts((0..2048).map(move |i| first + 2 * i), 4 << 10);
+            (0..128).map(move |i| whole.slice(16 * i, 16))
+        };
+        let inputs = [input(0).collect(), input(1).collect()];
+        let sizes = merge_texts(inputs, 1024, (0..4096).collect()).await?;
+        assert_eq!(sizes, vec![(1024, 4 << 20); 4]);
+        Ok(())
+    }
 
     // The number in the function is highly related to the memory limit we are testing
     // any change of the constant should be aware of

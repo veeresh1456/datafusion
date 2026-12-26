@@ -15,6 +15,7 @@ use crate::metrics::BaselineMetrics;
 use crate::sorts::builder::BatchBuilder;
 use crate::sorts::cursor::{Cursor, CursorValues};
 use crate::sorts::stream::PartitionedStream;
+use crate::spill::spilled_row_sizes::column_bytes;
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 
 use arrow::datatypes::SchemaRef;
@@ -192,12 +193,23 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             Some(Err(e)) => Poll::Ready(Err(e)),
             Some(Ok((cursor, batch))) => {
                 self.cursors[idx] = Some(Cursor::new(cursor));
-                let num_rows = batch.num_rows();
+                let num_rows = batch.num_rows().max(1);
+                let limited = self.max_batch_bytes.map(|max| (max, batch.clone()));
                 let size = match self.in_progress.push_batch(idx, batch) {
                     Ok(size) => size,
                     Err(e) => return Poll::Ready(Err(e)),
                 };
-                self.avg_row_bytes[idx] = size.div_ceil(num_rows.max(1));
+                let mut row_bytes = size.div_ceil(num_rows);
+                // A slice of a larger batch keeps the memory of all of its rows.
+                // Its own are measured only if that memory would cut an output.
+                if let Some((max, batch)) = limited
+                    && row_bytes.saturating_mul(self.batch_size) > max
+                {
+                    let columns = batch.columns().iter();
+                    let own: usize = columns.map(|c| column_bytes(c.as_ref())).sum();
+                    row_bytes = row_bytes.min(own.div_ceil(num_rows));
+                }
+                self.avg_row_bytes[idx] = row_bytes;
                 Poll::Ready(Ok(()))
             }
         }

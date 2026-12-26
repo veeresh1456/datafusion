@@ -16,7 +16,7 @@ use datafusion_common::{Result, assert_or_internal_err};
 /// An output batch ends before its rows pass this many bytes, however few they
 /// are. Batches without long values (text, binary, structs and lists) are not
 /// measured: the target number of rows bounds them.
-const MAX_BATCH_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_BATCH_BYTES: usize = 10 * 1024 * 1024;
 
 /// Concatenate multiple [`RecordBatch`]es and apply a limit
 ///
