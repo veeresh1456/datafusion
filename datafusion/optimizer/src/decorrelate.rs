@@ -115,8 +115,6 @@ pub struct PullUpCorrelatedExpr {
     /// it is visiting, outermost first. Inside the alias it starts anew: the
     /// tables there have names that mean other tables, or none, outside it.
     outer_scopes: Vec<RelationScope>,
-    /// How many columns [`Self::rename_hidden_cols`] has given a name.
-    renamed_cols: usize,
 }
 
 impl Default for PullUpCorrelatedExpr {
@@ -145,7 +143,6 @@ impl PullUpCorrelatedExpr {
             depends_only_on_input_having_rows_above: Vec::new(),
             groups_rows_above: Vec::new(),
             outer_scopes: Vec::new(),
-            renamed_cols: 0,
         }
     }
 
@@ -997,40 +994,45 @@ impl PullUpCorrelatedExpr {
         }
     }
 
-    /// Gives each of `cols` whose name an expression of `projection` has taken,
-    /// `CAST(o.k AS ..)` or `max(o.k) AS k`, a name of its own, in the filters
-    /// that read it too. Returns the expressions the projection has to add.
+    /// The list of an `IN` may cast the column that a condition reads too, and
+    /// `CAST(o.k AS ..)` takes the name `o.k`. Gives each such column of `cols` a
+    /// name of its own, in the filters that read it too, and returns the
+    /// expressions the projection has to add.
+    ///
+    /// Only for the `IN`'s own list, the subquery's root: every filter gathered
+    /// is from below it, so the name means the same column in each.
     fn rename_hidden_cols(
         &mut self,
         projection: &Projection,
         cols: &mut BTreeSet<Column>,
     ) -> Result<Vec<Expr>> {
-        let taken = projection
-            .expr
-            .iter()
-            .map(Expr::qualified_name)
-            .collect::<Vec<_>>();
+        if self.in_predicate_opt.is_none() || !self.column_refs_above.is_empty() {
+            return Ok(vec![]);
+        }
+        let schema = projection.input.schema();
         let names = cols.clone();
         let mut renamed = HashMap::new();
+        let mut added = vec![];
         for col in &names {
-            let hidden = taken.iter().any(|(relation, name)| {
-                relation.is_none() && (*name == col.name || *name == col.flat_name())
-            });
-            if !hidden || projection.expr.contains(&Expr::Column(col.clone())) {
+            let col_expr = Expr::Column(col.clone());
+            if projection.expr.contains(&col_expr)
+                || !collides_with_existing(&projection.expr, &col_expr)
+                || !schema.has_column(col)
+            {
                 continue;
             }
-            let schema = projection.input.schema();
-            let name = loop {
-                self.renamed_cols += 1;
-                let name = format!("__correlated_col_{}", self.renamed_cols);
-                if !schema.has_column_with_unqualified_name(&name) {
-                    break name;
-                }
-            };
+            let name = (1..)
+                .map(|n| format!("__correlated_col_{n}"))
+                .find(|name| {
+                    !schema.has_column_with_unqualified_name(name)
+                        && !renamed.values().any(|col: &Column| col.name == *name)
+                })
+                .unwrap_or_default();
+            added.push(col_expr.alias(name.clone()));
             renamed.insert(col, Column::new_unqualified(name));
         }
         if renamed.is_empty() {
-            return Ok(vec![]);
+            return Ok(added);
         }
 
         for filters in [&mut self.join_filters, &mut self.correlated_filters] {
@@ -1042,10 +1044,6 @@ impl PullUpCorrelatedExpr {
         for held in self.correlated_subquery_cols_map.values_mut() {
             *held = held.iter().map(new_name).collect();
         }
-        let added = renamed
-            .iter()
-            .map(|(col, new)| Expr::Column((*col).clone()).alias(new.name.clone()))
-            .collect();
         *cols = names.iter().map(new_name).collect();
         Ok(added)
     }
