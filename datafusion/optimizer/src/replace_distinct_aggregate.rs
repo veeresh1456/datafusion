@@ -71,7 +71,8 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
             LogicalPlan::Distinct(Distinct::All(input)) => {
                 // Every column: a wildcard leaves out the second key of a `USING` join.
                 let columns = input.schema().columns();
-                let group_expr = columns.into_iter().map(Expr::Column).collect::<Vec<_>>();
+                let group_expr =
+                    columns.into_iter().map(Expr::Column).collect::<Vec<_>>();
 
                 if group_expr.is_empty() {
                     // Special case: there are no columns to group by, so we can't replace it by a group by
