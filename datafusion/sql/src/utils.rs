@@ -231,10 +231,7 @@ pub(crate) fn extract_aliases(exprs: &[Expr]) -> HashMap<String, Expr> {
 /// alias, swap it for the alias's underlying expression. Nested occurrences
 /// are left alone: PostgreSQL only resolves a top-level identifier as an
 /// output alias in clauses like ORDER BY and DISTINCT ON.
-pub(crate) fn substitute_top_level_alias(
-    expr: Expr,
-    aliases: &HashMap<String, Expr>,
-) -> Expr {
+fn substitute_top_level_alias(expr: Expr, aliases: &HashMap<String, Expr>) -> Expr {
     if let Expr::Column(col) = &expr
         && col.relation.is_none()
         && let Some(underlying) = aliases.get(&col.name)

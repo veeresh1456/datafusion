@@ -32,21 +32,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
         literal_to_column: bool,
-        additional_schema: Option<&DFSchema>,
+        expr_schema: Option<&DFSchema>,
     ) -> Result<Vec<SortExpr>> {
         if order_by_exprs.is_empty() {
             return Ok(vec![]);
         }
 
-        let mut combined_schema;
-        let order_by_schema = match additional_schema {
-            Some(schema) => {
-                combined_schema = input_schema.clone();
-                combined_schema.merge(schema);
-                &combined_schema
-            }
-            None => input_schema,
-        };
+        let order_by_schema = expr_schema.unwrap_or(input_schema);
 
         let mut sort_expr_vec = Vec::with_capacity(order_by_exprs.len());
 

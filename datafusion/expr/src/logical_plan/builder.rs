@@ -15,7 +15,7 @@ use crate::expr::{Alias, Cast, PlannedReplaceSelectItem, Sort as SortExpr, TryCa
 use crate::expr_rewriter::{
     ColumnNormalizer, coerce_plan_expr_for_schema, normalize_col,
     normalize_col_with_schemas_and_ambiguity_check, normalize_cols, normalize_sorts,
-    rewrite_sort_cols_by_aggs,
+    replace_col, rewrite_sort_cols_by_aggs,
 };
 use crate::logical_plan::{
     Aggregate, Analyze, AsOfJoin, AsOfMatch, Distinct, DistinctOn, EmptyRelation,
@@ -898,7 +898,7 @@ impl LogicalPlanBuilder {
             LogicalPlan::Projection(Projection {
                 input,
                 mut expr,
-                schema: _,
+                schema,
             }) if missing_cols.iter().all(|c| input.schema().has_column(c)) => {
                 let mut missing_exprs = missing_cols
                     .iter()
@@ -912,6 +912,16 @@ impl LogicalPlanBuilder {
                 if is_distinct {
                     Self::ambiguous_distinct_check(&missing_exprs, missing_cols, &expr)?;
                 }
+                let missing_exprs = missing_exprs.into_iter().map(|e| {
+                    let hidden = match &e {
+                        Expr::Column(c) => hidden_name(&schema, c),
+                        _ => None,
+                    };
+                    match hidden {
+                        Some(name) => e.alias(name),
+                        None => e,
+                    }
+                });
                 expr.extend(missing_exprs);
                 project(Arc::unwrap_or_clone(input), expr)
             }
@@ -1024,6 +1034,20 @@ impl LogicalPlanBuilder {
                 fetch,
             })));
         }
+
+        let hidden: Vec<(Column, Column)> = missing_cols
+            .iter()
+            .filter_map(|c| {
+                let name = hidden_name(schema, c)?;
+                Some((c.clone(), Column::new_unqualified(name)))
+            })
+            .collect();
+        let hidden: HashMap<&Column, &Column> =
+            hidden.iter().map(|(c, named)| (c, named)).collect();
+        let sorts = sorts
+            .into_iter()
+            .map(|sort| Ok(sort.with_expr(replace_col(sort.expr.clone(), &hidden)?)))
+            .collect::<Result<Vec<_>>>()?;
 
         // remove pushed down sort columns
         let new_expr = schema.columns().into_iter().map(Expr::Column).collect();
@@ -2319,6 +2343,14 @@ fn projection_exprs(
     }
 
     Ok(projected_expr)
+}
+
+/// The name of `column`, which only a sort over a projection of `schema` reads, if an
+/// output has the column's own: `ORDER BY a + 0` under `SELECT -a AS a`.
+fn hidden_name(schema: &DFSchema, column: &Column) -> Option<String> {
+    schema
+        .has_column_without_table(&column.name)
+        .then(|| format!("{}:sort", column.flat_name()))
 }
 
 /// Gives an expression that has the name of another a name of its own, with the one

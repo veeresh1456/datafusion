@@ -929,6 +929,43 @@ fn select_repeated_name_used() {
     }
 }
 
+/// In ORDER BY a bare name is an output's, and a name inside an expression a column's
+/// of the input, as in PostgreSQL.
+#[test]
+fn order_by_name_of_output_and_input() {
+    let plan = logical_plan("SELECT -age AS age FROM person ORDER BY age").unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Sort: age ASC NULLS LAST
+      Projection: (- person.age) AS age
+        TableScan: person
+    "
+    );
+    let plan = logical_plan("SELECT -age AS age FROM person ORDER BY age + 1").unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: age
+      Sort: person.age:sort + Int64(1) ASC NULLS LAST
+        Projection: (- person.age) AS age, person.age AS person.age:sort
+          TableScan: person
+    "
+    );
+    let plan =
+        logical_plan("SELECT DISTINCT age + 1 AS age FROM person ORDER BY age + 1")
+            .unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Sort: age ASC NULLS LAST
+      Distinct:
+        Projection: person.age + Int64(1) AS age
+          TableScan: person
+    "
+    );
+}
+
 #[test]
 fn select_different_aggregates_of_one_name() {
     let plan = logical_plan(

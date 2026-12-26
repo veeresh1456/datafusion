@@ -14,8 +14,7 @@ use crate::utils::{
     DedupedProjection, alias_same_names, check_columns_satisfy_exprs, extract_aliases,
     rebase_expr, references_volatile_alias, resolve_aliases_to_exprs, resolve_columns,
     resolve_positions_to_exprs, rewrite_recursive_unnest_bottom_up,
-    rewrite_recursive_unnests_bottom_up, substitute_top_level_alias,
-    substitute_top_level_aliases_in_sorts,
+    rewrite_recursive_unnests_bottom_up, substitute_top_level_aliases_in_sorts,
 };
 
 use arrow::datatypes::DataType;
@@ -193,11 +192,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let mut order_by =
             to_order_by_exprs_with_select(query_order_by, Some(&select_exprs))?;
         for order_by_expr in &mut order_by {
-            if let Some(position) = self.output_position(
-                &order_by_expr.expr,
-                &projected_plan,
-                base_plan.schema(),
-            )? {
+            if let Some(position) =
+                self.output_position(&order_by_expr.expr, &projected_plan)?
+            {
                 order_by_expr.expr = position_literal(position);
             }
         }
@@ -209,19 +206,23 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let mut combined_schema = base_plan.schema().as_ref().clone();
         combined_schema.merge(&output_schema);
 
-        // Order-by expressions prioritize referencing columns from the select list,
-        // then from the FROM clause.
+        // A bare name in ORDER BY is an output's first, which its position stands for by
+        // now. Inside an expression it is a column's of the FROM clause first.
         let order_by_rex = self.order_by_to_sort_expr(
             order_by,
             &output_schema,
             planner_context,
             true,
-            Some(base_plan.schema().as_ref()),
+            Some(&combined_schema),
         )?;
         let order_by_rex = normalize_sorts(order_by_rex, &projected_plan)?;
 
         // This alias map is resolved and looked up in both having exprs and group by exprs
-        let alias_map = extract_aliases(&select_exprs);
+        // A name that a column of the input has is that column's there.
+        let mut alias_map = extract_aliases(&select_exprs);
+        for f in base_plan.schema().fields() {
+            alias_map.remove(f.name());
+        }
 
         // DISTINCT ON expressions are parsed alongside HAVING / QUALIFY so
         // they participate in aggregate / window discovery and get rebased
@@ -238,24 +239,19 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             Some(Distinct::On(exprs)) => std::mem::take(exprs),
             _ => Vec::new(),
         };
-        let mut on_expr_schema = output_schema.clone();
-        on_expr_schema.merge(base_plan.schema());
         let on_exprs_pre_aggr: Vec<Expr> = on_exprs_sql
             .into_iter()
             .map(|e| {
-                if let Some(position) =
-                    self.output_position(&e, &projected_plan, base_plan.schema())?
-                {
-                    return Ok(select_exprs[position - 1].clone().unalias());
-                }
-                let expr =
-                    self.sql_expr_to_logical_expr(e, &on_expr_schema, planner_context)?;
                 // PostgreSQL only substitutes an output alias when the whole
                 // ON expression is a bare identifier. `b` resolves to the
                 // alias; `b + 0` keeps `b` as the input column.
-                let expr = substitute_top_level_alias(expr, &alias_map);
+                if let Some(position) = self.output_position(&e, &projected_plan)? {
+                    return Ok(select_exprs[position - 1].clone().unalias());
+                }
+                let expr =
+                    self.sql_expr_to_logical_expr(e, &combined_schema, planner_context)?;
                 let expr = normalize_col(expr, &projected_plan)?;
-                let (expr, _) = expr.infer_placeholder_types(&on_expr_schema)?;
+                let (expr, _) = expr.infer_placeholder_types(&combined_schema)?;
                 Ok(expr)
             })
             .collect::<Result<Vec<Expr>>>()?;
@@ -334,20 +330,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             exprs
                 .into_iter()
                 .map(|mut e| {
-                    // Aliases from the projection can conflict with same-named expressions in the input
-                    let mut alias_map = alias_map.clone();
-                    for f in base_plan.schema().fields() {
-                        alias_map.remove(f.name());
-                    }
                     let window_span = self.window_function_span(&e, &alias_map);
                     if let SQLExpr::Identifier(ident) = &e {
                         let name = self.ident_normalizer.normalize(ident.clone());
                         if !base_plan.schema().has_column_with_unqualified_name(&name)
-                            && let Some(position) = self.output_position(
-                                &e,
-                                &projected_plan,
-                                base_plan.schema(),
-                            )?
+                            && let Some(position) =
+                                self.output_position(&e, &projected_plan)?
                         {
                             e = position_literal(position);
                         }
@@ -630,6 +618,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 self.filter_post_projection(plan, qualify_post_projection, "QUALIFY")?
             }
             Some(Distinct::Distinct) => {
+                let outputs: HashMap<Expr, Column> = select_exprs_post_aggr
+                    .iter()
+                    .map(|e| {
+                        let (relation, name) = e.qualified_name();
+                        (e.clone().unalias(), Column::new(relation, name))
+                    })
+                    .collect();
                 let plan = self.try_process_unnest(plan, select_exprs_post_aggr)?;
                 // HAVING and QUALIFY are evaluated before DISTINCT
                 let plan =
@@ -639,6 +634,21 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     qualify_post_projection,
                     "QUALIFY",
                 )?;
+                // Only the outputs are left to sort by: ORDER BY may repeat one's
+                // whole expression.
+                order_by_rex = order_by_rex
+                    .into_iter()
+                    .map(|sort| {
+                        let output = match &sort.expr {
+                            Expr::Column(c) if plan.schema().has_column(c) => None,
+                            expr => outputs.get(expr),
+                        };
+                        match output {
+                            Some(c) => sort.with_expr(Expr::Column(c.clone())),
+                            None => sort,
+                        }
+                    })
+                    .collect();
                 LogicalPlanBuilder::from(plan).distinct()?.build()?
             }
             Some(Distinct::On(_))
@@ -661,8 +671,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     // so a bare ORDER BY alias (e.g. `ORDER BY x` where
                     // SELECT has `a AS x`) must be swapped back to the
                     // underlying input expression first.
-                    order_by_rex =
-                        substitute_top_level_aliases_in_sorts(order_by_rex, &alias_map);
+                    order_by_rex = substitute_top_level_aliases_in_sorts(
+                        order_by_rex,
+                        &extract_aliases(&select_exprs),
+                    );
                     LogicalPlanBuilder::from(base_plan)
                         .distinct_on(on_exprs_post_aggr, select_exprs, None)?
                         .build()?
@@ -1352,16 +1364,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
     }
 
-    /// The position of the output of a `SELECT` list over `input` that `expr`, a bare
-    /// name in `ORDER BY`, `DISTINCT ON` or `GROUP BY`, stands for. `None` if it is no
-    /// output's, or is found by name. Errors if it is that of two outputs with different
-    /// expressions, as PostgreSQL does.
+    /// The position of the output of a `SELECT` list that `expr`, a bare name in
+    /// `ORDER BY`, `DISTINCT ON` or `GROUP BY`, stands for. `None` if it is no output's.
+    /// Errors if it is that of two outputs with different expressions, as PostgreSQL
+    /// does.
     fn output_position(
         &self,
         expr: &SQLExpr,
         projected: &LogicalPlan,
-        input: &DFSchema,
     ) -> Result<Option<usize>> {
+        if let SQLExpr::Nested(expr) = expr {
+            return self.output_position(expr, projected);
+        }
         let SQLExpr::Identifier(ident) = expr else {
             return Ok(None);
         };
@@ -1375,9 +1389,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 field: Box::new(Column::new_unqualified(&name)),
             });
         }
-        let by_name = *projected.schema().field(at).name() == name
-            && input.check_written_once(None, &name).is_ok();
-        Ok((!by_name).then_some(at + 1))
+        Ok(Some(at + 1))
     }
 
     /// Wrap a plan in a projection
