@@ -31,7 +31,9 @@
 //!   tasks
 //! - Operators that can go on working without polling an input: a join that pairs the rows of batches
 //!   it holds, or a sort that emits what it has in memory. They take a unit of the budget for about
-//!   each batch of rows they work on.
+//!   each batch of rows they work on. One join does not yet: a correlated `NOT IN` pairs a probe batch
+//!   with all rows of its scope whose value is NULL, or for a NULL probe value with all of its scope,
+//!   in one go.
 //!
 //! ## Adding yield points
 //!

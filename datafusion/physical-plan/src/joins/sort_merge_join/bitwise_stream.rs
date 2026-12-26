@@ -436,7 +436,7 @@ impl BitwiseSortMergeJoinStream {
     /// Spill the in-memory inner key buffer to disk and clear it. One key
     /// group can spill repeatedly; every call appends to `writer` — the
     /// group's single open spill file — creating it on first use.
-    fn spill_inner_key_buffer(
+    async fn spill_inner_key_buffer(
         &mut self,
         writer: &mut Option<InProgressSpillFile>,
     ) -> Result<()> {
@@ -448,6 +448,8 @@ impl BitwiseSortMergeJoinStream {
         }
         let writer = writer.as_mut().unwrap();
         for batch in self.inner_key_buffer.drain(..) {
+            // The writes are synchronous.
+            consume_budget().await;
             writer.append_batch(&batch)?;
         }
         self.inner_buffer_size = 0;
@@ -676,7 +678,7 @@ impl BitwiseSortMergeJoinStream {
             // is exhausted, spill the entire buffer to disk.
             if self.try_resize_reservation().is_err() {
                 if self.runtime_env.disk_manager.tmp_files_enabled() {
-                    self.spill_inner_key_buffer(&mut writer)?;
+                    self.spill_inner_key_buffer(&mut writer).await?;
                 } else {
                     // Re-attempt to get the error message
                     self.try_resize_reservation().map_err(|e| {

@@ -87,6 +87,7 @@ use datafusion_physical_expr_common::physical_expr::{
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
 use futures::{Stream, StreamExt, TryStreamExt, future::poll_fn, ready, stream};
 
+use crate::coop::cooperative;
 use crate::execution_plan::{Boundedness, EmissionType};
 use crate::joins::utils::{
     ColumnIndex, JoinKeyComparator, JoinOn, OnceAsync, build_join_schema,
@@ -757,11 +758,13 @@ struct BroadcastRightInput {
 
 impl BroadcastRightInput {
     fn stream(&self) -> Result<SendableRecordBatchStream> {
-        Ok(Box::pin(MemoryStream::try_new(
+        // One left row can skip any number of right rows, so these batches take
+        // units of the task's budget as a scan's do.
+        Ok(Box::pin(cooperative(MemoryStream::try_new(
             self.batches.clone(),
             Arc::clone(&self.schema),
             None,
-        )?))
+        )?)))
     }
 }
 

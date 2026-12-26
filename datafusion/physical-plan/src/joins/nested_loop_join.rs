@@ -77,6 +77,7 @@ use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, Stream, StreamExt};
 use log::debug;
 use parking_lot::Mutex;
+use tokio::task::coop::consume_budget;
 
 use crate::metrics::SpillMetrics;
 use crate::spill::replayable_spill_input::ReplayableStreamSource;
@@ -1348,9 +1349,13 @@ async fn spill_left_input(
     let build_timer = metrics.build_time.timer();
     let mut spill_file =
         spill_manager.create_in_progress_file("NestedLoopJoin left spill")?;
+    build_timer.done();
     let mut num_rows = 0;
 
     for batch in buffered {
+        // The writes are synchronous, and this can be all of the query's memory.
+        consume_budget().await;
+        let _build_timer = metrics.build_time.timer();
         if batch.num_rows() > 0 {
             num_rows += batch.num_rows();
             spill_file.append_batch(&batch)?;
@@ -1360,6 +1365,7 @@ async fn spill_left_input(
     // before the rest of the stream is drained.
     reservation.free();
 
+    let build_timer = metrics.build_time.timer();
     for batch in pending.into_iter() {
         if batch.num_rows() > 0 {
             metrics.build_input_batches.add(1);
