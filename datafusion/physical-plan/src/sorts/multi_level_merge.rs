@@ -26,6 +26,7 @@ use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::gc_view_arrays;
 use crate::spill::spill_manager::GetSlicedSize;
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
+use datafusion_execution::spill_file::LEAST_READ_UNIT;
 use datafusion_execution::{RecordBatchStream, SendableRecordBatchStream};
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use futures::TryStreamExt;
@@ -211,6 +212,10 @@ pub(crate) struct MultiLevelMergeBuilder {
     fan_in: Option<MemoryReservation>,
     /// Avoid merging more runs than needed before the final replay pass.
     size_intermediate_merges: bool,
+    /// The pass being seated reads files that have a read unit in
+    /// [`LEAST_READ_UNIT`]s: two runs didn't fit with whole units, which splitting
+    /// their batches wouldn't change.
+    least_reads: bool,
     fetch: Option<usize>,
     enable_round_robin_tie_breaker: bool,
 }
@@ -255,6 +260,7 @@ impl MultiLevelMergeBuilder {
             fan_in_headroom: None,
             fan_in: None,
             size_intermediate_merges: false,
+            least_reads: false,
             enable_round_robin_tie_breaker,
             fetch,
         }
@@ -469,6 +475,7 @@ impl MultiLevelMergeBuilder {
                 let minimum_number_of_required_streams =
                     2_usize.saturating_sub(self.sorted_streams.len());
 
+                self.least_reads = false;
                 let (mut sorted_spill_files, buffer_size) = match self
                     .get_sorted_spill_files_to_merge(
                         2,
@@ -491,6 +498,7 @@ impl MultiLevelMergeBuilder {
                 let mut fan_in = self.fan_in.as_mut().map(MemoryReservation::take);
 
                 if self.size_intermediate_merges
+                    && !self.least_reads
                     && self.sorted_streams.is_empty()
                     && !self.sorted_spill_files.is_empty()
                 {
@@ -518,6 +526,7 @@ impl MultiLevelMergeBuilder {
                             .all(|(file, limit)| {
                                 file.max_record_batch_memory
                                     == first.max_record_batch_memory
+                                    && file.file.read_unit() == first.file.read_unit()
                                     && limit == first_limit
                             });
                         if uniform_runs {
@@ -556,10 +565,13 @@ impl MultiLevelMergeBuilder {
                 // a later pass.
                 let mut output_batch_size = self.batch_size;
                 for (spill, batch_size_limit) in sorted_spill_files {
+                    let read_bytes = read_bytes(&spill, self.least_reads, buffer_size);
                     let stream = self
                         .spill_manager
                         .clone()
                         .with_batch_read_buffer_capacity(buffer_size)
+                        // Part of this merge's reservation.
+                        .with_reserved_read_bytes(read_bytes)
                         .read_spill_as_stream(
                             spill.file,
                             Some(spill.max_record_batch_memory),
@@ -707,7 +719,8 @@ impl MultiLevelMergeBuilder {
                 spill.max_record_batch_memory,
                 // Size will be the same as the sliced size, bc it is a spilled batch.
                 spill.max_record_batch_memory,
-            ) * buffer_len;
+            ) * buffer_len
+                + read_bytes(spill, self.least_reads, buffer_len);
             total_needed += per_spill;
 
             // If a run cannot shrink, allow only the minimum merge without
@@ -770,6 +783,23 @@ impl MultiLevelMergeBuilder {
                             // Try again with smaller buffer size, it will be slower but at least we can merge
                             return self.get_sorted_spill_files_to_merge(
                                 buffer_len - 1,
+                                minimum_number_of_required_streams,
+                                reservation,
+                                allow_minimum_without_headroom,
+                            );
+                        }
+
+                        // Splitting batches doesn't make what a remote file fetches
+                        // smaller, so fetch less first.
+                        let fetches = self
+                            .sorted_spill_files
+                            .iter()
+                            .take(minimum_number_of_required_streams)
+                            .any(|(spill, _)| spill.file.read_unit() > LEAST_READ_UNIT);
+                        if !self.least_reads && fetches {
+                            self.least_reads = true;
+                            return self.get_sorted_spill_files_to_merge(
+                                buffer_len,
                                 minimum_number_of_required_streams,
                                 reservation,
                                 allow_minimum_without_headroom,
@@ -1049,6 +1079,18 @@ fn split_batch_in_half(batch: RecordBatch) -> Vec<RecordBatch> {
     vec![batch.slice(0, mid), batch.slice(mid, num_rows - mid)]
 }
 
+/// Bytes that reading `spill` fetches at once, for `buffer_len` batches: 0 for a
+/// local file.
+fn read_bytes(spill: &SortedSpillFile, least: bool, buffer_len: usize) -> usize {
+    let unit = spill.file.read_unit();
+    let unit = if least {
+        unit.min(LEAST_READ_UNIT)
+    } else {
+        unit
+    };
+    unit * buffer_len
+}
+
 /// Grows `reservation`, or `fan_in` for what `reservation` doesn't already
 /// hold, so that together they hold at least `needed`.
 fn try_grow_seats(
@@ -1140,6 +1182,7 @@ mod tests {
         FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
     };
     use datafusion_execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+    use datafusion_execution::spill_file::{SpillFile, SpillWriter};
     use datafusion_physical_expr::expressions::{Column, col};
     use datafusion_physical_expr_common::metrics::{
         ExecutionPlanMetricsSet, SpillMetrics,
@@ -1498,6 +1541,64 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    /// A spill file whose reader fetches 8 MiB at once, as one on an object store.
+    struct RemoteFile(Arc<dyn SpillFile>);
+
+    impl SpillFile for RemoteFile {
+        fn size(&self) -> Option<u64> {
+            self.0.size()
+        }
+
+        fn read_stream(
+            &self,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<bytes::Bytes>> + Send>>> {
+            self.0.read_stream()
+        }
+
+        fn read_unit(&self) -> usize {
+            8 * 1024 * 1024
+        }
+
+        fn open_writer(&self) -> Result<Box<dyn SpillWriter>> {
+            self.0.open_writer()
+        }
+    }
+
+    /// Two runs of remote files don't fit the pool with whole fetches, however
+    /// small their batches are split. The merge must fetch less instead.
+    #[tokio::test]
+    async fn remote_runs_merge_with_less_memory_than_their_fetches() -> Result<()> {
+        let env = Arc::new(RuntimeEnv::default());
+        let schema = test_schema();
+        let spill_manager = build_spill_manager(&env, &schema);
+        let files = [0, 1].map(|first| {
+            let values = (0..4096).map(|value| value * 2 + first).collect();
+            let run = make_sorted_spill_file(&spill_manager, &schema, values);
+            SortedSpillFile {
+                file: Arc::new(RemoteFile(run.file)),
+                ..run
+            }
+        });
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(10 * 1024 * 1024));
+
+        let builder = build_merge_builder(
+            spill_manager,
+            Arc::clone(&schema),
+            files.into(),
+            &pool,
+            8192,
+        );
+        let batches: Vec<RecordBatch> = builder
+            .create_spillable_merge_stream()
+            .try_collect()
+            .await?;
+
+        let merged = concat_batches(&schema, &batches)?;
+        let merged = merged.column(0).as_primitive::<Int64Type>();
+        assert!(merged.values().iter().copied().eq(0..8192));
         Ok(())
     }
 

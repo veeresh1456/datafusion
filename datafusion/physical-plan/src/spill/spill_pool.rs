@@ -29,7 +29,9 @@ use super::spill_manager::SpillManager;
 ///
 /// This enables:
 /// 1. **Short critical sections**: The outer lock is held only for queue operations
-/// 2. **I/O outside locks**: Disk I/O happens while holding only the file-specific lock
+/// 2. **I/O outside locks**: A push takes the file's writer out of it, and writes without
+///    any lock. A backend may wait there, for a network say, and the reader's poll takes
+///    the file-specific lock
 /// 3. **Concurrent operations**: Reader can access the queue while writer does I/O
 ///
 /// **Lock ordering discipline**: Never hold both locks simultaneously to prevent deadlock.
@@ -146,14 +148,14 @@ impl Drop for SpillPoolSink {
             drop(shared);
 
             for file in files {
-                let mut file_shared = file.lock();
-
-                // Finish the current writer if it exists
-                if let Some(mut writer) = file_shared.writer.take() {
+                // Finish the current writer if it exists, without the file's lock
+                let writer = file.lock().writer.take();
+                if let Some(mut writer) = writer {
                     // Ignore errors on drop - we're in destructor
                     let _ = writer.finish();
                 }
 
+                let mut file_shared = file.lock();
                 // Mark as finished so readers know not to wait for more data
                 file_shared.writer_finished = true;
 
@@ -234,14 +236,18 @@ impl SpillPoolSink {
         // This allows readers to access the queue while we do disk I/O
         drop(shared);
 
-        // Write batch to current file - lock only the specific file
-        let mut file_shared = write_file.lock();
-
-        // Append the batch
-        if let Some(ref mut writer) = file_shared.writer {
+        // Write the batch without the file's lock. The file has left `open_write_files`,
+        // so nobody else writes or finishes it meanwhile.
+        let mut writer = write_file.lock().writer.take();
+        if let Some(writer) = &mut writer {
             writer.append_batch(batch)?;
             // make sure we flush the writer for readers
             writer.flush()?;
+        }
+
+        // Tell the reader of the batch - lock only the specific file
+        let mut file_shared = write_file.lock();
+        if writer.is_some() {
             file_shared.batches_written += 1;
             file_shared.estimated_size += batch_size;
         }
@@ -252,10 +258,12 @@ impl SpillPoolSink {
         let max_file_size_reached = file_shared.estimated_size > self.max_file_size_bytes;
 
         if max_file_size_reached {
+            drop(file_shared);
             // Finish the IPC writer
-            if let Some(mut writer) = file_shared.writer.take() {
+            if let Some(mut writer) = writer {
                 writer.finish()?;
             }
+            let mut file_shared = write_file.lock();
             // Mark as finished so readers know not to wait for more data
             file_shared.writer_finished = true;
             // Wake reader waiting on this file (it's now finished)
@@ -264,6 +272,7 @@ impl SpillPoolSink {
             // Don't place `write_file` back in the `open_write_files` queue so we don't
             // try writing to it again
         } else {
+            file_shared.writer = writer;
             // Release file lock
             drop(file_shared);
             // Put back the current file for further writing
@@ -829,6 +838,7 @@ mod tests {
     use datafusion_execution::runtime_env::RuntimeEnv;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_execution::{SpillFile, SpillWriter, TempFileFactory};
+    use futures::FutureExt;
     use std::pin::Pin;
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1702,10 +1712,9 @@ mod tests {
     type ReadHook = Arc<dyn Fn() -> ReadBehavior + Send + Sync>;
 
     /// Test double for a spill file that runs `write_hook` before every disk
-    /// write or flush, and consults `read_hook` before every read. Writers write
-    /// while holding their file's lock, so a hook that blocks pauses a
-    /// `push_batch` at exactly the point where it has a file checked out for
-    /// writing; a read delay makes an older file's bytes arrive after a newer
+    /// write or flush, and consults `read_hook` before every read. A hook that
+    /// blocks pauses a `push_batch` at exactly the point where it has a file
+    /// checked out for writing; a read delay makes an older file's bytes arrive after a newer
     /// file's, and a read error fails the read. Data still goes to real
     /// temporary files.
     struct IoHookFactory {
@@ -1837,7 +1846,7 @@ mod tests {
     /// Regression test for <https://github.com/apache/datafusion/issues/24883>.
     ///
     /// Two writers push concurrently. The first writer is held inside its first
-    /// write to disk (holding its file's lock) while the second writer pushes.
+    /// write to disk while the second writer pushes.
     /// On the unfixed pool that leaves two open files with one batch each, and
     /// the reader, which only ever drained the oldest file, parked on that file
     /// once it had read its single batch even though the second batch was on
@@ -1867,9 +1876,8 @@ mod tests {
         let (writer1, mut reader) = mpsc_channel(1024 * 1024, Arc::clone(&spill_manager));
         let writer2 = writer1.clone();
 
-        // Writer 1 pushes and is held inside its first disk write, holding its
-        // file's lock. The writers run on plain threads because `push_batch`
-        // blocks.
+        // Writer 1 pushes and is held inside its first disk write. The writers run
+        // on plain threads because `push_batch` blocks.
         let writer1 = std::thread::spawn(move || {
             writer1.push_batch(&create_test_batch(0, 10)).unwrap();
             writer1
@@ -1921,6 +1929,53 @@ mod tests {
         drop(writer2);
         assert!(reader.next().await.is_none());
 
+        Ok(())
+    }
+
+    /// A write may wait, for a network say. A poll of the reader must not wait with
+    /// it: it would block a thread that other tasks need.
+    #[tokio::test]
+    async fn test_reader_does_not_block_while_a_write_waits() -> Result<()> {
+        let (other_writes, _other_writes) = mpsc::channel();
+        let gate = Arc::new(WriteGate {
+            taken: AtomicBool::new(true),
+            entered: Barrier::new(2),
+            release: Barrier::new(2),
+            other_writes,
+        });
+        let write_hook: WriteHook = {
+            let gate = Arc::clone(&gate);
+            Arc::new(move || gate.hold_if_first())
+        };
+        let (spill_manager, _disk_manager) = spill_manager_with_io_hooks(
+            write_hook,
+            Arc::new(|| ReadBehavior::Delay(Duration::ZERO)),
+        )?;
+        let (writer, mut reader) = spsc_channel(1024 * 1024, spill_manager);
+        writer.push_batch(&create_test_batch(0, 10))?;
+        assert_eq!(id_of(&reader.next().await.unwrap()?), 0);
+
+        // The next write of the same file is held.
+        gate.taken.store(false, Ordering::SeqCst);
+        let writer = std::thread::spawn(move || {
+            writer.push_batch(&create_test_batch(10, 10)).unwrap();
+        });
+        gate.entered.wait();
+
+        let (polled_tx, polled) = mpsc::channel();
+        let reading = std::thread::spawn(move || {
+            let pending = reader.next().now_or_never().is_none();
+            let _ = polled_tx.send(pending);
+            reader
+        });
+        let polled = polled.recv_timeout(Duration::from_secs(30));
+        gate.release.wait();
+        writer.join().unwrap();
+        let mut reader = reading.join().unwrap();
+        assert_eq!(polled, Ok(true), "the poll waited for the write");
+
+        assert_eq!(id_of(&reader.next().await.unwrap()?), 10);
+        assert!(reader.next().await.is_none());
         Ok(())
     }
 

@@ -494,14 +494,22 @@ impl std::io::Write for FileSpillWriter {
                 .used_disk_space
                 .fetch_sub(len, Ordering::Relaxed);
 
-            return Err(std::io::Error::other(format!(
+            return Err(resources_datafusion_err!(
                 "The used disk space during the spilling process has exceeded the allowable limit of {}. \
                         Please try increasing the config: `datafusion.runtime.max_temp_directory_size`.",
                 human_readable_size(limit as usize)
-            )));
+            )
+            .into());
         }
 
-        self.file.write_all(buf).map_err(DataFusionError::IoError)?;
+        if let Err(e) = self.file.write_all(buf) {
+            // Counted above, but never added to the file's usage, which is what its
+            // drop gives back.
+            self.disk_manager
+                .used_disk_space
+                .fetch_sub(len, Ordering::Relaxed);
+            return Err(e);
+        }
 
         self.current_file_disk_usage
             .fetch_add(len, Ordering::Relaxed);

@@ -4,12 +4,17 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use datafusion_common::Result;
+use datafusion_common::{Result, not_impl_err};
 use futures::Stream;
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+
+/// The least bytes a reader of a [`SpillFile`] with a [`SpillFile::read_unit`] is
+/// given to fetch with, when there is no memory for a whole unit.
+pub const LEAST_READ_UNIT: usize = 1024 * 1024;
 
 /// Abstraction over a spill file backend.
 /// Implementations handle their own quota enforcement and blocking concerns.
@@ -25,6 +30,38 @@ pub trait SpillFile: Send + Sync {
 
     /// Returns file contents as an async stream of byte chunks.
     fn read_stream(&self) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>>;
+
+    /// Bytes that [`Self::read_stream`] fetches at once and holds beside the
+    /// decoded batch, once for the batch being read and once for each batch read
+    /// ahead. 0, as for a local file, if it holds nothing worth reserving.
+    fn read_unit(&self) -> usize {
+        0
+    }
+
+    /// As [`Self::read_stream`], for a caller that has reserved `held` bytes for
+    /// what the stream fetches: it holds no more than those, and reserves none
+    /// itself. `held` is at least [`LEAST_READ_UNIT`]. Only called on a file with a
+    /// [`Self::read_unit`].
+    fn read_stream_reserved(
+        &self,
+        _held: usize,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>> {
+        self.read_stream()
+    }
+
+    /// Returns the bytes of `range` as an async stream of byte chunks, for a
+    /// finished file that has no [`Self::path`].
+    fn read_range(
+        &self,
+        _range: Range<u64>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>> {
+        not_impl_err!("reading a range of this spill file")
+    }
+
+    /// Bytes of this file that are not on a local disk.
+    fn remote_size(&self) -> u64 {
+        0
+    }
 
     /// Opens a writer for appending data to this file.
     fn open_writer(&self) -> Result<Box<dyn SpillWriter>>;

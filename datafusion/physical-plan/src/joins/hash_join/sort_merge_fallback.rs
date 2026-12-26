@@ -260,6 +260,7 @@ async fn finish_sort(
     ctx.spill_metrics
         .spilled_rows
         .add(spills.spilled_rows.value());
+    ctx.spill_metrics.add_remote_bytes(spills.remote_bytes());
 
     Ok(sorted)
 }

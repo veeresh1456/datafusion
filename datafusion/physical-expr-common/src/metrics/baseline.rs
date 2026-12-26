@@ -4,7 +4,12 @@
 
 //! Metrics common for almost all operators
 
-use std::{borrow::Cow, collections::BTreeMap, sync::Arc, task::Poll};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+    task::Poll,
+};
 
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, utils::memory::get_record_batch_memory_size};
@@ -268,6 +273,13 @@ pub struct SpillMetrics {
 
     /// total spilled rows during the execution of the operator
     pub spilled_rows: Count,
+
+    /// bytes of `spilled_bytes` that went to a remote backend, see
+    /// [`Self::add_remote_bytes`]
+    remote_bytes: Arc<OnceLock<Count>>,
+
+    /// where `remote_bytes` is registered, and for which partition
+    registry: (ExecutionPlanMetricsSet, usize),
 }
 
 impl SpillMetrics {
@@ -277,7 +289,31 @@ impl SpillMetrics {
             spill_file_count: MetricBuilder::new(metrics).spill_count(partition),
             spilled_bytes: MetricBuilder::new(metrics).spilled_bytes(partition),
             spilled_rows: MetricBuilder::new(metrics).spilled_rows(partition),
+            remote_bytes: Arc::default(),
+            registry: (metrics.clone(), partition),
         }
+    }
+
+    /// Counts bytes, already in `spilled_bytes`, that went to a remote backend, as
+    /// the metric `spilled_remote_bytes`. It is registered with the first of them,
+    /// so operators that never spill remotely don't show it.
+    pub fn add_remote_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let (metrics, partition) = &self.registry;
+        self.remote_bytes
+            .get_or_init(|| {
+                MetricBuilder::new(metrics)
+                    .with_category(super::MetricCategory::Bytes)
+                    .counter("spilled_remote_bytes", *partition)
+            })
+            .add(bytes);
+    }
+
+    /// The bytes counted by [`Self::add_remote_bytes`].
+    pub fn remote_bytes(&self) -> usize {
+        self.remote_bytes.get().map_or(0, Count::value)
     }
 }
 
