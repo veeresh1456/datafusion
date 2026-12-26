@@ -15,10 +15,12 @@ use datafusion::physical_plan::aggregates::{
 };
 use datafusion::physical_plan::execution_plan::Boundedness;
 use datafusion::prelude::SessionContext;
-use datafusion_common::{DataFusionError, JoinType, ScalarValue, exec_datafusion_err};
+use datafusion_common::{
+    DataFusionError, JoinSide, JoinType, ScalarValue, exec_datafusion_err,
+};
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_expr_common::operator::Operator;
-use datafusion_expr_common::operator::Operator::{Divide, Eq, Gt, Modulo};
+use datafusion_expr_common::operator::Operator::{Divide, Eq, Gt, Lt, Modulo, Plus};
 use datafusion_functions_aggregate::min_max;
 use datafusion_physical_expr::Partitioning;
 use datafusion_physical_expr::expressions::{
@@ -30,7 +32,10 @@ use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_optimizer::ensure_coop::EnsureCooperative;
 use datafusion_physical_plan::coop::make_cooperative;
 use datafusion_physical_plan::filter::FilterExec;
-use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode, SortMergeJoinExec};
+use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
+use datafusion_physical_plan::joins::{
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode, SortMergeJoinExec,
+};
 use datafusion_physical_plan::memory::{LazyBatchGenerator, LazyMemoryExec};
 use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion_physical_plan::repartition::RepartitionExec;
@@ -751,6 +756,107 @@ async fn hash_join_without_repartition_and_no_agg(
     )?);
 
     query_yields(join, session_ctx.task_ctx()).await
+}
+
+/// `batches` batches of 8,192 rows: a `key` that all rows share and a `value` of 0 or more.
+fn rows_of_one_key(batches: i64) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    let rows = Arc::new(make_lazy_exec_with_range("value", 0..batches * 8192, false));
+    let value = col("value", &rows.schema())?;
+    let key = binary(Arc::clone(&value), Modulo, lit(1_i64), &rows.schema())?;
+    let columns = vec![
+        ProjectionExpr::new(key, "key"),
+        ProjectionExpr::new(value, "value"),
+    ];
+    Ok(Arc::new(ProjectionExec::try_new(columns, rows)?))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PairingJoin {
+    Hash,
+    NestedLoop,
+    Cross,
+    SortMerge,
+    SortMergeSemi,
+}
+
+/// A join pairs the rows it holds for as long as that takes, here 33 billion pairs of which the
+/// filter passes none: it must yield though it polls no input and emits nothing.
+///
+/// The inputs have few batches: with as many as the task's budget of 128, reading them would make the
+/// join yield, whatever it does with the pairs.
+#[rstest]
+#[tokio::test]
+async fn join_that_drops_every_pair_yields(
+    #[values(
+        PairingJoin::Hash,
+        PairingJoin::NestedLoop,
+        PairingJoin::Cross,
+        PairingJoin::SortMerge,
+        PairingJoin::SortMergeSemi
+    )]
+    join: PairingJoin,
+) -> Result<(), Box<dyn Error>> {
+    let left = rows_of_one_key(50)?;
+    let right = rows_of_one_key(10)?;
+    let on = vec![(col("key", &left.schema())?, col("key", &right.schema())?)];
+
+    // left.value + right.value < 0
+    let negative_sum = |left: usize, right: usize, schema: &Schema| {
+        let left = Arc::new(Column::new("value", left));
+        let sum = binary(left, Plus, Arc::new(Column::new("value", right)), schema)?;
+        binary(sum, Lt, lit(0_i64), schema)
+    };
+    let value = Field::new("value", DataType::Int64, false);
+    let pair = Arc::new(Schema::new(vec![value.clone(), value]));
+    let sides = [JoinSide::Left, JoinSide::Right];
+    let filter = JoinFilter::new(
+        negative_sum(0, 1, &pair)?,
+        sides.map(|side| ColumnIndex { index: 1, side }).to_vec(),
+        pair,
+    );
+
+    let plan: Arc<dyn ExecutionPlan> = match join {
+        PairingJoin::Hash => Arc::new(HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            Some(filter),
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?),
+        PairingJoin::NestedLoop => Arc::new(NestedLoopJoinExec::try_new(
+            left,
+            right,
+            Some(filter),
+            &JoinType::Inner,
+            None,
+        )?),
+        PairingJoin::Cross => {
+            let pairs = Arc::new(CrossJoinExec::new(left, right));
+            let predicate = negative_sum(1, 3, &pairs.schema())?;
+            Arc::new(FilterExec::try_new(predicate, pairs)?)
+        }
+        PairingJoin::SortMerge | PairingJoin::SortMergeSemi => {
+            let join_type = match join {
+                PairingJoin::SortMergeSemi => JoinType::LeftSemi,
+                _ => JoinType::Inner,
+            };
+            Arc::new(SortMergeJoinExec::try_new(
+                left,
+                right,
+                on,
+                Some(filter),
+                join_type,
+                vec![SortOptions::default()],
+                NullEquality::NullEqualsNothing,
+            )?)
+        }
+    };
+
+    query_yields(plan, SessionContext::new().task_ctx()).await
 }
 
 #[derive(Debug)]

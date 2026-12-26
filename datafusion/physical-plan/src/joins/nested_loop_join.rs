@@ -7,13 +7,14 @@
 use std::fmt::Formatter;
 use std::ops::{BitOr, ControlFlow};
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Poll, ready};
 
 use super::utils::{
     asymmetric_join_output_partitioning, need_produce_result_in_final,
     reorder_output_after_swap, swap_join_projection,
 };
 use crate::common::can_project;
+use crate::coop::poll_consume_budget;
 use crate::execution_plan::{EmissionType, boundedness_from_children};
 use crate::filter_pushdown::{
     ChildFilterDescription, FilterDescription, FilterPushdownPhase, PushedDownPredicate,
@@ -2275,6 +2276,14 @@ impl Stream for NestedLoopJoinStream {
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         loop {
+            // These states work on the rows already held: each left row is paired
+            // with the whole right batch, whether or not a pair passes the filter.
+            if matches!(
+                self.state,
+                NLJState::ProbeRight | NLJState::EmitLeftUnmatched
+            ) {
+                ready!(poll_consume_budget(cx));
+            }
             match self.state {
                 // # NLJState transitions
                 // --> FetchingRight

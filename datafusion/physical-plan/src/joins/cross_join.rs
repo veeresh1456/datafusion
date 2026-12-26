@@ -42,6 +42,7 @@ use datafusion_physical_expr::equivalence::join_equivalence_properties;
 
 use futures::{StreamExt, TryStreamExt};
 use num_traits::Zero;
+use tokio::task::coop::consume_budget;
 
 /// Data of the left side that is buffered into memory
 #[derive(Debug)]
@@ -689,6 +690,8 @@ impl CrossJoinStream {
     ) -> Result<()> {
         while let Some(right_batch) = self.fetch_probe_batch().await? {
             for left_index in 0..self.left_data.num_rows() {
+                // The consumer may drop every row and ask for more.
+                consume_budget().await;
                 let join_timer = self.join_metrics.join_time.timer();
                 let result =
                     build_batch(left_index, &right_batch, &self.left_data, &self.schema)?;

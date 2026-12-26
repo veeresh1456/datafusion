@@ -46,6 +46,7 @@ use datafusion_execution::{SpillFile, TryEmitter, async_try_stream};
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
 
 use futures::StreamExt;
+use tokio::task::coop::consume_budget;
 
 /// Represents a chunk of joined data from streamed and buffered side
 pub(super) struct StreamedJoinedChunk {
@@ -1553,6 +1554,11 @@ impl MaterializingSortMergeJoinStream {
         &mut self,
         emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
     ) -> Result<()> {
+        // A key group's pairs are made from the rows held, and a filter can drop
+        // them all, so neither input nor consumer is polled between batches of them.
+        self.stop_join_time();
+        consume_budget().await;
+        self.start_join_time();
         self.restore_spilled_batches_for_freeze().await?;
         self.freeze_all()?;
 

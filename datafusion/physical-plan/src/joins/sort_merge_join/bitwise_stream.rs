@@ -135,6 +135,7 @@ use datafusion_execution::{
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
 
 use futures::StreamExt;
+use tokio::task::coop::consume_budget;
 
 /// Evaluates join key expressions against a batch, returning one array per key.
 fn evaluate_join_keys(
@@ -782,7 +783,8 @@ impl BitwiseSortMergeJoinStream {
                             outer_group_start,
                             outer_group_len,
                             matched_count,
-                        )?;
+                        )
+                        .await?;
                     }
                     Some(Err(e)) => return Err(e),
                     None => {
@@ -810,7 +812,8 @@ impl BitwiseSortMergeJoinStream {
                     outer_group_start,
                     outer_group_len,
                     matched_count,
-                )?;
+                )
+                .await?;
                 if matched_count == outer_group_len {
                     break 'outer;
                 }
@@ -1144,7 +1147,7 @@ impl BitwiseSortMergeJoinStream {
 /// OR-ing results into the matched bitset. Returns the updated matched count.
 /// Extracted as a free function so Rust can split borrows on the stream struct.
 #[expect(clippy::too_many_arguments)]
-fn eval_filter_for_inner_slice(
+async fn eval_filter_for_inner_slice(
     outer_is_left: bool,
     filter: &JoinFilter,
     outer_slice: &RecordBatch,
@@ -1165,6 +1168,10 @@ fn eval_filter_for_inner_slice(
             break;
         }
 
+        // Each inner row is a batch of pairs of its own, one per outer row. The
+        // clock of `join_time` keeps running if this yields: two clock reads a row
+        // would cost more than the yields they leave out.
+        consume_budget().await;
         let filter_result = evaluate_filter_for_inner_row(
             outer_is_left,
             filter,

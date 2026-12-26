@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use crate::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
+use crate::coop::poll_consume_budget;
 use crate::joins::Map;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::exec::JoinLeftData;
@@ -723,13 +724,17 @@ impl HashJoinStream {
                 HashJoinStreamState::FetchProbeBatch => {
                     handle_state!(ready!(self.fetch_probe_batch(cx)))
                 }
+                // One probe batch can match any number of build rows, and a filter
+                // can drop every pair, so neither input nor consumer is polled.
                 HashJoinStreamState::ProcessProbeBatch(_) => {
+                    ready!(poll_consume_budget(cx));
                     handle_state!(self.process_probe_batch())
                 }
                 HashJoinStreamState::ExhaustedProbeSide => {
                     handle_state!(self.prepare_unmatched_build_rows())
                 }
                 HashJoinStreamState::EmitUnmatchedBuildRows(_) => {
+                    ready!(poll_consume_budget(cx));
                     handle_state!(self.emit_unmatched_build_rows())
                 }
                 HashJoinStreamState::SortMergeFallback => {

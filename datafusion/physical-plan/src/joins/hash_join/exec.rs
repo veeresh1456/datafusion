@@ -97,6 +97,7 @@ use datafusion_physical_expr_common::physical_expr::fmt_sql;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use futures::TryStreamExt;
 use parking_lot::Mutex;
+use tokio::task::coop::consume_budget;
 
 use super::partitioned_hash_eval::SeededRandomState;
 
@@ -3382,7 +3383,8 @@ async fn collect_left_input(
         not_in,
         &array_map_created_count,
         prepared,
-    );
+    )
+    .await;
     match in_memory {
         Ok(data) => Ok(BuildSideOutcome::InMemory(Arc::new(data))),
         // The batches fit, but the hash table (or a bitmap) on top of them
@@ -3413,7 +3415,7 @@ async fn collect_left_input(
 /// counts as memory that can spill: the finished table, which can't, is moved to
 /// a reservation that says so.
 #[expect(clippy::too_many_arguments)]
-fn build_in_memory(
+async fn build_in_memory(
     random_state: &RandomState,
     schema: &SchemaRef,
     batches: &mut Vec<RecordBatch>,
@@ -3487,6 +3489,7 @@ fn build_in_memory(
         // indices end up on top of the chains. Each batch is indexed at its
         // position in the forward concatenation below.
         for batch in batches.iter().rev() {
+            consume_budget().await;
             offset -= batch.num_rows();
             hashes_buffer.clear();
             hashes_buffer.resize(batch.num_rows(), 0);

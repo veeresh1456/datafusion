@@ -29,6 +29,9 @@
 //! - New source operators that do not make use of Tokio resources
 //! - Exchange like operators that do not use Tokio's `Channel` implementation to pass data between
 //!   tasks
+//! - Operators that can go on working without polling an input: a join that pairs the rows of batches
+//!   it holds, or a sort that emits what it has in memory. They take a unit of the budget for about
+//!   each batch of rows they work on.
 //!
 //! ## Adding yield points
 //!
@@ -190,6 +193,15 @@ where
             value
         }
     }
+}
+
+/// Takes one unit of the task's budget: [`tokio::task::coop::consume_budget`] for code that polls.
+///
+/// Call it before a step of work, with all state kept for the next poll. A step that polls an input
+/// needs none, as the leaf below takes it.
+pub(crate) fn poll_consume_budget(cx: &mut Context<'_>) -> Poll<()> {
+    std::task::ready!(tokio::task::coop::poll_proceed(cx)).made_progress();
+    Poll::Ready(())
 }
 
 impl<T> RecordBatchStream for CooperativeStream<T>
