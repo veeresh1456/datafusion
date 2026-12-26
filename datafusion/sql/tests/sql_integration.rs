@@ -914,6 +914,7 @@ fn select_repeated_name_used() {
         "SELECT id FROM person WHERE id IN (SELECT id FROM person p, person q)",
         "SELECT id FROM person WHERE EXISTS (SELECT 1 FROM person p, person q WHERE EXISTS \
          (SELECT 1 FROM orders WHERE order_id = id))",
+        "SELECT id FROM person p JOIN person q USING (id), (SELECT 5 AS id)",
     ] {
         let err = logical_plan(sql).expect_err(sql).strip_backtrace();
         assert!(
@@ -1047,6 +1048,49 @@ fn using_key_of_outer_joins() {
               TableScan: person
     "
     );
+    // Also where a side is a subquery or VALUES without an alias.
+    let plan = logical_plan(
+        "SELECT * FROM (SELECT id, age FROM person) a \
+         FULL JOIN (SELECT id + 0 AS id, state FROM person) USING (id)",
+    )
+    .unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: CASE WHEN a.id IS NOT NULL THEN a.id ELSE unnamed_subquery.id END AS id, a.age, person.state
+      Full Join: Using a.id = unnamed_subquery.id
+        SubqueryAlias: a
+          Projection: person.id, person.age
+            TableScan: person
+        Projection: id AS id, person.state
+          Projection: person.id + Int64(0) AS id, person.state
+            TableScan: person
+    "
+    );
+    let plan = logical_plan(
+        "SELECT id FROM (SELECT id + 0 AS id FROM person) JOIN person a USING (id) \
+         WHERE id > 1 ORDER BY -id",
+    )
+    .unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Sort: (- unnamed_subquery.id) ASC NULLS LAST
+      Projection: unnamed_subquery.id
+        Filter: unnamed_subquery.id > Int64(1)
+          Inner Join: Using unnamed_subquery.id = a.id
+            Projection: id AS id
+              Projection: person.id + Int64(0) AS id
+                TableScan: person
+            SubqueryAlias: a
+              TableScan: person
+    "
+    );
+    logical_plan(
+        "SELECT column1, count(*) FROM (VALUES (1), (2)) JOIN (VALUES (2)) USING (column1) \
+         GROUP BY column1 HAVING column1 > 1",
+    )
+    .unwrap();
     // An INNER or LEFT JOIN's is the left column, so that a filter reaches both sides.
     let plan = logical_plan(
         "SELECT id FROM person a JOIN person b USING (id) LEFT JOIN person c USING (id) \

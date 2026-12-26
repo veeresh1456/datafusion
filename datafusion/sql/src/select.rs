@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::expr::{QUALIFY_HELP, reject_window_functions};
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use crate::query::{position_literal, to_order_by_exprs_with_select};
+use crate::relation::name_shared_columns;
 use crate::utils::{
     CheckColumnsMustReferenceAggregatePurpose, CheckColumnsSatisfyExprsPurpose,
     DedupedProjection, alias_same_names, check_columns_satisfy_exprs, extract_aliases,
@@ -1223,7 +1224,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 for input in from {
                     // Join `input` with the current result (`left`).
                     let right = self.plan_table_with_joins(input, planner_context)?;
-                    left = left.cross_join(right)?;
+                    let (named, right) = name_shared_columns(left.build()?, right)?;
+                    left = LogicalPlanBuilder::from(named).cross_join(right)?;
                     // Update the outer FROM schema.
                     let left_schema = Some(Arc::clone(left.schema()));
                     planner_context.set_outer_from_schema(left_schema);

@@ -6,13 +6,16 @@ use crate::expr::reject_window_functions;
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use datafusion_common::metadata::written_name;
 use datafusion_common::{
-    Column, HashMap, Result, not_impl_err, plan_datafusion_err, plan_err,
+    Column, DFSchema, HashMap, Result, TableReference, not_impl_err, plan_datafusion_err,
+    plan_err,
 };
-use datafusion_expr::{JoinType, LogicalPlan, LogicalPlanBuilder};
+use datafusion_expr::expr::Alias;
+use datafusion_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Projection};
 use sqlparser::ast::{
     Join, JoinConstraint, JoinOperator, ObjectName, TableFactor, TableWithJoins,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 
 const JOIN_ON_HELP: &str =
     "Compute the window function in a subquery and join on its result";
@@ -48,6 +51,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         } else {
             self.create_relation(join.relation, planner_context)?
         };
+        let (left, right) = name_shared_columns(left, right)?;
         match join.join_operator {
             JoinOperator::LeftOuter(constraint) | JoinOperator::Left(constraint) => {
                 self.parse_join(left, right, constraint, JoinType::Left, planner_context)
@@ -251,6 +255,64 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 .build(),
         }
     }
+}
+
+/// The two sides of a join, where a column without a table, of a subquery or VALUES
+/// without an alias, gets one if the other side has a column of its name too. A schema
+/// can't hold both otherwise. A side that refers to an outer query, as a LATERAL does,
+/// stays as it is.
+pub(crate) fn name_shared_columns(
+    left: LogicalPlan,
+    right: LogicalPlan,
+) -> Result<(LogicalPlan, LogicalPlan)> {
+    let is_shared = has_shared_column(left.schema(), right.schema())
+        || has_shared_column(right.schema(), left.schema());
+    if !is_shared
+        || !left.all_out_ref_exprs().is_empty()
+        || !right.all_out_ref_exprs().is_empty()
+    {
+        return Ok((left, right));
+    }
+    let right = name_columns_shared_with(left.schema(), right)?;
+    let left = name_columns_shared_with(right.schema(), left)?;
+    Ok((left, right))
+}
+
+/// Whether `schema` has a column without a table whose name `other` has too.
+fn has_shared_column(schema: &DFSchema, other: &DFSchema) -> bool {
+    schema.iter().any(|(table, field)| {
+        table.is_none() && other.has_column_with_unqualified_name(field.name())
+    })
+}
+
+fn name_columns_shared_with(other: &DFSchema, plan: LogicalPlan) -> Result<LogicalPlan> {
+    let schema = plan.schema();
+    // A projection would lose the keys that an earlier join has merged
+    if !has_shared_column(schema, other) || !schema.merged_keys().is_empty() {
+        return Ok(plan);
+    }
+    let is_taken = |name: &TableReference| {
+        let mut tables = schema.iter().chain(other.iter());
+        tables.any(|(table, _)| table == Some(name))
+    };
+    let mut name = TableReference::bare("unnamed_subquery");
+    let mut count = 0;
+    while is_taken(&name) {
+        count += 1;
+        name = TableReference::bare(format!("unnamed_subquery_{count}"));
+    }
+    let exprs = schema
+        .iter()
+        .map(|(table, field)| {
+            let column = Expr::Column(Column::from((table, field)));
+            if table.is_none() && other.has_column_with_unqualified_name(field.name()) {
+                Expr::Alias(Alias::new(column, Some(name.clone()), field.name()))
+            } else {
+                column
+            }
+        })
+        .collect();
+    Projection::try_new(exprs, Arc::new(plan)).map(LogicalPlan::Projection)
 }
 
 /// Errors if a `USING` or `NATURAL` join's key is the name of two columns of one side.
