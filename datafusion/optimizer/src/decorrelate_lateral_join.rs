@@ -21,7 +21,9 @@ use datafusion_common::tree_node::{
 use datafusion_common::{Column, Result, ScalarValue, TableReference};
 use datafusion_expr::logical_plan::{JoinType, Subquery};
 use datafusion_expr::utils::conjunction;
-use datafusion_expr::{Filter, LogicalPlan, LogicalPlanBuilder, SubqueryAlias};
+use datafusion_expr::{
+    Distinct, Filter, LogicalPlan, LogicalPlanBuilder, MaterializedCtePlan, SubqueryAlias,
+};
 
 /// Optimizer rule for rewriting lateral joins to joins
 #[derive(Default, Debug)]
@@ -104,13 +106,20 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
     // correlated and let the query error instead of returning wrong rows.
     // <https://github.com/apache/datafusion/issues/21198>
     // - An inner lateral join becomes an outer join that keeps every outer row,
-    //   so an outer row whose row the HAVING removes comes back with NULLs.
+    //   so an outer row whose row the HAVING removes comes back with NULLs. If
+    //   the HAVING removes the row of an empty group too, `count(*) > 0`, the
+    //   join stays an inner one, and gives the right rows.
     // - A HAVING that reads an outer column is moved into the join condition,
     //   where the count bug handling turns its unmatched rows into a count of 0,
     //   for a left lateral join too.
     if pull_up.pulled_up_scalar_agg
         && let Some(having) = having_over_ungrouped_aggregate(subquery_plan)
-        && (original_join_type == JoinType::Inner || having.predicate.contains_outer())
+        && !having.is_empty()
+        && (having
+            .iter()
+            .any(|filter| filter.predicate.contains_outer())
+            || (original_join_type == JoinType::Inner
+                && !pull_up.having_drops_empty_input))
     {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
@@ -178,13 +187,15 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
     }
 
     // Use a left join when the user wrote LEFT LATERAL or when a scalar
-    // aggregation was pulled up (preserves outer rows with no matches).
-    let join_type =
-        if original_join_type == JoinType::Left || pull_up.pulled_up_scalar_agg {
-            JoinType::Left
-        } else {
-            JoinType::Inner
-        };
+    // aggregation was pulled up (preserves outer rows with no matches), unless
+    // its HAVING leaves those out.
+    let join_type = if original_join_type == JoinType::Left
+        || (pull_up.pulled_up_scalar_agg && !pull_up.having_drops_empty_input)
+    {
+        JoinType::Left
+    } else {
+        JoinType::Inner
+    };
 
     // The correlation predicates (extracted from the subquery's WHERE) are
     // turned into the rewritten join's ON clause. There are three cases that
@@ -330,36 +341,34 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
     Ok(Transformed::new(new_plan, true, TreeNodeRecursion::Jump))
 }
 
-/// The `HAVING` of a subquery whose result is an ungrouped aggregate: a
-/// `Filter` between the subquery's output and that aggregate, with only
-/// projections and aliases around them. A filter below the aggregate only
-/// changes the aggregate's input, so it is not returned.
-fn having_over_ungrouped_aggregate(plan: &LogicalPlan) -> Option<&Filter> {
+/// The `HAVING` of a subquery whose result is an ungrouped aggregate: the
+/// `Filter`s between the subquery's output and that aggregate. A filter below the
+/// aggregate only changes the aggregate's input, so it is not returned.
+///
+/// `None` if the result is not an ungrouped aggregate's one row.
+fn having_over_ungrouped_aggregate(plan: &LogicalPlan) -> Option<Vec<&Filter>> {
     match plan {
+        LogicalPlan::Aggregate(aggregate) => {
+            aggregate.group_expr.is_empty().then(Vec::new)
+        }
         LogicalPlan::Projection(projection) => {
             having_over_ungrouped_aggregate(&projection.input)
         }
         LogicalPlan::SubqueryAlias(alias) => {
             having_over_ungrouped_aggregate(&alias.input)
         }
+        LogicalPlan::Distinct(Distinct::All(input)) => {
+            having_over_ungrouped_aggregate(input)
+        }
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+            having_over_ungrouped_aggregate(&cte.continuation)
+        }
         LogicalPlan::Filter(filter) => {
-            feeds_ungrouped_aggregate(&filter.input).then_some(filter)
+            let mut having = having_over_ungrouped_aggregate(&filter.input)?;
+            having.push(filter);
+            Some(having)
         }
         _ => None,
-    }
-}
-
-/// Whether `plan` is an ungrouped aggregate, seen through projections,
-/// aliases and filters.
-fn feeds_ungrouped_aggregate(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
-        LogicalPlan::Projection(projection) => {
-            feeds_ungrouped_aggregate(&projection.input)
-        }
-        LogicalPlan::SubqueryAlias(alias) => feeds_ungrouped_aggregate(&alias.input),
-        LogicalPlan::Filter(filter) => feeds_ungrouped_aggregate(&filter.input),
-        _ => false,
     }
 }
 
