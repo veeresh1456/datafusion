@@ -66,8 +66,9 @@ fn outputs_named<'a>(
 
 /// The schema by which an expression in `ORDER BY`, `HAVING` and the like finds the
 /// outputs of a `SELECT` list over `input`. A name that two of them have is ambiguous,
-/// but not if they are the same expression, or if it finds a column of `input`.
-fn output_schema(projected: &LogicalPlan, input: &DFSchema) -> Result<DFSchema> {
+/// but not if they are the same expression, or if it finds a column of `input`: there
+/// such an expression looks first, whatever the outputs are called.
+fn output_schema(projected: &LogicalPlan, input: &LogicalPlan) -> Result<DFSchema> {
     let schema = projected.schema();
     let LogicalPlan::Projection(projection) = projected else {
         return Ok(schema.as_ref().clone());
@@ -85,8 +86,9 @@ fn output_schema(projected: &LogicalPlan, input: &DFSchema) -> Result<DFSchema> 
                     })
             };
             let is_input = || {
-                input.has_column_with_unqualified_name(name)
-                    && !schema.has_column_without_table(name)
+                let column = Expr::Column(Column::new_unqualified(name));
+                input.schema().has_column_with_unqualified_name(name)
+                    && normalize_col(column, input).is_ok()
             };
             let is_found = name != field.name()
                 && matches!(expr, Expr::Alias(_))
@@ -222,7 +224,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 order_by_expr.expr = position_literal(position);
             }
         }
-        let output_schema = output_schema(&projected_plan, base_plan.schema())?;
+        let output_schema = output_schema(&projected_plan, &base_plan)?;
 
         // Place the fields of the base plan at the front so that when there are references
         // with the same name, the fields of the base plan will be searched first.

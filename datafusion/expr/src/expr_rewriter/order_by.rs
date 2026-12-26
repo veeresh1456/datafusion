@@ -27,6 +27,14 @@ pub fn rewrite_sort_cols_by_aggs(
         .into_iter()
         .map(|e| {
             let sort = e.into();
+            // A bare name of an output is that output, though a column of its input
+            // may have the name too.
+            if let Expr::Column(column) = &sort.expr
+                && column.relation.is_none()
+                && plan.schema().has_column_without_table(&column.name)
+            {
+                return Ok(sort);
+            }
             Ok(Sort::new(
                 rewrite_sort_col_by_aggs(sort.expr, &plan_inputs, &proj_exprs)?,
                 sort.asc,

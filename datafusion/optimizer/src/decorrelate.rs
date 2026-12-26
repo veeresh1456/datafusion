@@ -17,8 +17,8 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::utils::has_float_leaf;
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, HashMap, Result, ScalarValue, TableReference,
-    assert_or_internal_err, not_impl_err, plan_err,
+    Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, Result, ScalarValue,
+    TableReference, assert_or_internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::expr::{Alias, GroupingSet};
 use datafusion_expr::expr_rewriter::{replace_col, strip_outer_reference};
@@ -971,7 +971,16 @@ impl PullUpCorrelatedExpr {
         {
             self.can_pull_up = false;
         }
-        Ok(Transformed::yes(plan.recompute_schema()?))
+        // A column added on one side of a join, `o.v`, may clash with an output of the
+        // other that has no table, `CAST(o.v AS ..) AS v`.
+        match plan.clone().recompute_schema() {
+            Ok(plan) => Ok(Transformed::yes(plan)),
+            Err(DataFusionError::SchemaError(..)) => {
+                self.can_pull_up = false;
+                Ok(Transformed::new(plan, false, TreeNodeRecursion::Stop))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether the pull up can add its columns to a grouping set `Aggregate`,
@@ -1773,7 +1782,6 @@ fn filter_exprs_evaluation_result_on_empty_batch(
 mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Metadata};
-    use datafusion_common::DataFusionError;
     use datafusion_expr::{col, out_ref_col};
 
     #[test]
