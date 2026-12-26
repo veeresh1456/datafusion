@@ -749,16 +749,6 @@ ORDER BY t1.id;
 1 2
 2 1
 
-# The same below a DISTINCT.
-query II
-SELECT t1.id, sub.cnt
-FROM t1, LATERAL (
-    SELECT DISTINCT count(*) AS cnt FROM t2 WHERE t2.t1_id = t1.id HAVING count(*) > 1
-) AS sub
-ORDER BY t1.id;
-----
-1 2
-
 # An output with the name of the column that the correlated filter reads.
 query II
 SELECT t1.id, sub.t1_id

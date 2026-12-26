@@ -841,8 +841,14 @@ fn build_join(
         && keys_are_bare
         && (count_bug_compensation.is_some() || pull_up.pull_up_having_expr.is_none());
     if exists_sub_query && !compensable {
+        let drops_empty_input = pull_up.having_drops_empty_input;
         (new_plan, pull_up) = rewrite(false)?;
         count_bug_compensation = None;
+        // An outer row without a match has the aggregate's row for no rows too,
+        // which this rewrite loses.
+        if pull_up.pulled_up_scalar_agg && !drops_empty_input {
+            return Ok(None);
+        }
     }
     if !pull_up.can_pull_up {
         return Ok(None);

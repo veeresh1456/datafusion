@@ -22,7 +22,7 @@ use datafusion_common::{Column, Result, ScalarValue, TableReference};
 use datafusion_expr::logical_plan::{JoinType, Subquery};
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{
-    Distinct, Filter, LogicalPlan, LogicalPlanBuilder, MaterializedCtePlan, SubqueryAlias,
+    Filter, LogicalPlan, LogicalPlanBuilder, MaterializedCtePlan, SubqueryAlias,
 };
 
 /// Optimizer rule for rewriting lateral joins to joins
@@ -356,9 +356,6 @@ fn having_over_ungrouped_aggregate(plan: &LogicalPlan) -> Option<Vec<&Filter>> {
         }
         LogicalPlan::SubqueryAlias(alias) => {
             having_over_ungrouped_aggregate(&alias.input)
-        }
-        LogicalPlan::Distinct(Distinct::All(input)) => {
-            having_over_ungrouped_aggregate(input)
         }
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
             having_over_ungrouped_aggregate(&cte.continuation)

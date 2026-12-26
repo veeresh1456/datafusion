@@ -131,8 +131,8 @@ pub struct PullUpCorrelatedExpr {
     /// How many columns [`Self::rename_hidden_cols`] has given a name.
     renamed_cols: usize,
     /// Whether a `HAVING` drops the row that an ungrouped aggregate gives for no
-    /// rows, `count(*) > 0`. An outer row without a match then has no row of the
-    /// subquery at all.
+    /// rows, `count(*) > 0` or `max(v) > outer.m`. An outer row without a match
+    /// then has no row of the subquery at all.
     pub having_drops_empty_input: bool,
 }
 
@@ -508,10 +508,19 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 // two apart; where the output needs count-bug compensation it
                 // rejects the query instead of guessing. A `Filter` below the
                 // aggregate only prunes input rows and is left out.
-                if self
-                    .collected_count_expr_map
-                    .contains_key(&*plan_filter.input)
+                let mut drops_empty_input = false;
+                if let Some(expr_result_map) =
+                    self.collected_count_expr_map.get(&*plan_filter.input)
                 {
+                    for filter in &join_filters {
+                        filter_exprs_evaluation_result_on_empty_batch(
+                            filter,
+                            Arc::clone(plan_filter.input.schema()),
+                            expr_result_map,
+                            &mut HashMap::new(),
+                            &mut drops_empty_input,
+                        )?;
+                    }
                     self.having_like_join_filters
                         .extend(join_filters.iter().cloned());
                 }
@@ -523,7 +532,6 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     }
                 }
 
-                let mut drops_empty_input = false;
                 let mut expr_result_map_for_count_bug = HashMap::new();
                 let pull_up_expr_opt = if let Some(expr_result_map) =
                     self.collected_count_expr_map.get(&*plan_filter.input)
