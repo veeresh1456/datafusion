@@ -2447,8 +2447,12 @@ pub fn wrap_projection_for_join_if_necessary(
             if matches!(key, Expr::Cast(_)) || matches!(key, Expr::TryCast(_)) {
                 let alias = format!("{key}");
                 key.clone().alias(alias)
-            } else {
+            } else if matches!(key, Expr::Column(_) | Expr::Alias(_)) {
                 key.clone()
+            } else {
+                // The projection qualifies the key's columns, and with them its
+                // name, by which it is looked up below.
+                key.clone().alias(key.schema_name().to_string())
             }
         })
         .collect::<Vec<_>>();
@@ -2649,6 +2653,20 @@ mod tests {
             err.strip_backtrace(),
             @"Error during planning: table_name cannot be empty"
         );
+    }
+
+    /// The projection writes the column as `employee_csv.id`.
+    #[test]
+    fn join_key_of_an_unqualified_column_is_found() -> Result<()> {
+        let input =
+            table_scan(Some("employee_csv"), &employee_schema(), None)?.build()?;
+        let key = col("id") + lit(1);
+        let (plan, keys, projected) =
+            wrap_projection_for_join_if_necessary(&[key], input)?;
+        assert!(projected);
+        assert_eq!(keys.len(), 1);
+        assert!(plan.schema().has_column(&keys[0]), "{:?}", keys[0]);
+        Ok(())
     }
 
     #[test]
