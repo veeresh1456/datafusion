@@ -585,8 +585,8 @@ impl PruningStatistics for RowGroupPruningStatistics<'_> {
     fn min_values(&self, column: &Column) -> Option<ArrayRef> {
         let converter = self.min_max_statistics_converter(column)?;
         let mut values = converter.row_group_mins(self.metadata_iter()).ok()?;
-        if let Some(has_nan) = self.has_nan(converter.parquet_column_index()) {
-            values = mask_nan_mins(&values, has_nan)?;
+        if self.has_nan(converter.parquet_column_index()).is_some() {
+            values = mask_nan_mins(&values)?;
         }
         self.mask_untrusted_byte_array_stats(converter.parquet_column_index(), values)
     }
@@ -958,7 +958,7 @@ mod tests {
             (1.0, 2.0, Some(0)),
             (1.0, 2.0, Some(1)),
             (f64::NAN, f64::NAN, None),
-            (f64::NAN, f64::NAN, Some(1000)),
+            (f64::NAN, f64::NAN, Some(1)),
         ]
         .map(|(min, max, nan_count)| {
             let stats = ValueStatistics::new(Some(min), Some(max), None, Some(0), false)
@@ -968,8 +968,8 @@ mod tests {
 
         for (expr, kept, fully_matched) in [
             (col("f").gt(lit(100.0)), vec![0, 2, 3, 4], vec![]),
-            (col("f").lt(lit(0.0)), vec![3], vec![]),
-            (col("f").lt_eq(lit(100.0)), vec![0, 1, 2, 3], vec![1]),
+            (col("f").lt(lit(0.0)), vec![3, 4], vec![]),
+            (col("f").lt_eq(lit(100.0)), vec![0, 1, 2, 3, 4], vec![1]),
         ] {
             let predicate = build_test_pruning_predicate(
                 logical2physical(&expr, &schema),
@@ -992,33 +992,32 @@ mod tests {
         }
     }
 
-    // A Float16 is stored as fixed bytes and has the same missing NaN.
+    // A Float16's bounds leave NaN out too. They aren't used at all; once they are,
+    // they need what the other floats' have.
     #[test]
-    fn float16_maximum_needs_a_nan_count() {
+    fn float16_bounds_are_not_used() {
         let schema = Schema::new(vec![Field::new("f", DataType::Float16, true)]);
         let schema_descr = get_test_schema_descr(vec![
             PrimitiveTypeField::new("f", PhysicalType::FIXED_LEN_BYTE_ARRAY)
                 .with_logical_type(LogicalType::Float16)
                 .with_byte_len(2),
         ]);
-        let groups = [None, Some(0)].map(|nan_count| {
-            let one = FixedLenByteArray::from(vec![0x00, 0x3C]);
-            let stats =
-                ValueStatistics::new(Some(one.clone()), Some(one), None, Some(0), false)
-                    .with_nan_count(nan_count);
-            get_row_group_meta_data(
-                &schema_descr,
-                vec![ParquetStatistics::FixedLenByteArray(stats)],
-            )
-        });
+        let one = FixedLenByteArray::from(vec![0x00, 0x3C]);
+        let stats =
+            ValueStatistics::new(Some(one.clone()), Some(one), None, Some(0), false);
+        let group = get_row_group_meta_data(
+            &schema_descr,
+            vec![ParquetStatistics::FixedLenByteArray(stats)],
+        );
         let statistics = RowGroupPruningStatistics {
             parquet_schema: &schema_descr,
             column_orders: None,
-            row_group_metadatas: groups.iter().collect(),
+            row_group_metadatas: vec![&group],
             arrow_schema: &schema,
         };
-        let maxes = statistics.max_values(&Column::from_name("f")).unwrap();
-        assert!(maxes.is_null(0) && maxes.is_valid(1));
+        let column = Column::from_name("f");
+        assert!(statistics.min_values(&column).is_none());
+        assert!(statistics.max_values(&column).is_none());
     }
 
     #[test]

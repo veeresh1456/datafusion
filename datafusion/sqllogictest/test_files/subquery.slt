@@ -2094,7 +2094,8 @@ CREATE TABLE dedup_outer(k INT) AS VALUES (1), (2);
 statement ok
 CREATE TABLE dedup_inner(k TEXT, v INT) AS VALUES ('1', 10), ('1', 20), ('01', 30), ('01', 40);
 
-# TODO(#26014): should match DuckDB (1, 2), not main's answer.
+# Several texts of one number are one group, see
+# https://github.com/apache/datafusion/issues/26014
 # correlated_exists_groupless_count_agg_duplicate_match_dedup
 query I rowsort
 SELECT o.k FROM dedup_outer o WHERE EXISTS (
@@ -2102,8 +2103,8 @@ SELECT o.k FROM dedup_outer o WHERE EXISTS (
 )
 ----
 1
+2
 
-# TODO(#26014): should match DuckDB, not main's answer.
 # correlated_not_exists_groupless_count_agg_duplicate_match_dedup
 query I rowsort
 SELECT o.k FROM dedup_outer o WHERE NOT EXISTS (
@@ -2111,7 +2112,6 @@ SELECT o.k FROM dedup_outer o WHERE NOT EXISTS (
 )
 ----
 1
-2
 
 statement ok
 DROP TABLE dedup_outer;
@@ -2125,7 +2125,6 @@ CREATE TABLE cte_dedup_outer(k INT) AS VALUES (1), (2), (3);
 statement ok
 CREATE TABLE cte_dedup_inner(k TEXT, v INT) AS VALUES ('1', 10), ('01', 20), ('2', 30);
 
-# TODO(#26014): should match DuckDB, not main's answer.
 # correlated_exists_groupless_count_agg_duplicate_match_dedup_via_cte
 query I
 SELECT o.k FROM cte_dedup_outer o WHERE EXISTS (
@@ -2133,8 +2132,8 @@ SELECT o.k FROM cte_dedup_outer o WHERE EXISTS (
   SELECT c FROM agg WHERE c = 2
 )
 ----
+1
 
-# TODO(#26014): should match DuckDB, not main's answer.
 # correlated_not_exists_groupless_count_agg_duplicate_match_dedup_via_cte
 query I rowsort
 SELECT o.k FROM cte_dedup_outer o WHERE NOT EXISTS (
@@ -2142,7 +2141,6 @@ SELECT o.k FROM cte_dedup_outer o WHERE NOT EXISTS (
   SELECT c FROM agg WHERE c = 2
 )
 ----
-1
 2
 3
 
@@ -3941,9 +3939,13 @@ statement error DataFusion error: This feature is not implemented: Physical plan
 SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY win_inner.id) AS rn FROM win_inner WHERE win_inner.y = win_outer.k + CAST(random() * 0 AS INT)) AS w) AS m FROM win_outer ORDER BY win_outer.k;
 
 # A lossy `CAST(f AS INT) = k` matches several `f` values for one outer row, so
-# the subquery stays correlated. The right answer is `(1, 2), (2, NULL), (5, NULL)`.
-statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
+# the window is partitioned by the cast.
+query II
 SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY v.id) AS rn FROM (VALUES (1, 1.2), (2, 1.4)) AS v(id, f) WHERE CAST(v.f AS INT) = win_outer.k) AS w) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 2
+2 NULL
+5 NULL
 
 # A window over an aggregate with count bug handling stays correlated.
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
@@ -4739,26 +4741,26 @@ SELECT o.a, EXISTS (
   SELECT 1 FROM (SELECT sum(a) s FROM t27691_i WHERE a = o.a) e, t27691_u u
 ) FROM t27691 o ORDER BY o.a;
 
-# Below an Unnest, the aggregate is still pulled up. These queries give no
-# row for an outer row without a match either way.
-query I
+# The same below an Unnest. Expected: 1, 2.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
 SELECT o.a FROM t27691 o WHERE o.a IN (
   SELECT unnest(make_array(m)) FROM (SELECT max(a) m FROM t27691_i WHERE a = o.a) e
 ) ORDER BY o.a;
-----
-1
-2
 
-query I
+# Expected: 4.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
+SELECT o.a FROM t27691 o WHERE o.a - 4 IN (
+  SELECT unnest(make_array(c)) FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
+) ORDER BY o.a;
+
+# Expected: 1, 2.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT o.a FROM t27691 o WHERE EXISTS (
   SELECT 1 FROM (
     SELECT unnest(make_array(c)) v
     FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e
   ) y WHERE v > 0
 ) ORDER BY o.a;
-----
-1
-2
 
 # An aggregate without GROUP BY that reads no outer column does not.
 query I
@@ -4793,6 +4795,17 @@ SELECT (
   SELECT count(*) FROM (SELECT a AS x FROM t27691_i) e, t27691_u u WHERE e.x < o.a
 ) FROM t27691 o;
 
+# It leaves a lateral join an inner one: no row for 4.
+query III
+SELECT o.a, l.x, l.m FROM t27691 o CROSS JOIN LATERAL (
+  SELECT e.x, z.m FROM (SELECT a AS x FROM t27691_i WHERE a = o.a) e
+  CROSS JOIN (SELECT max(b) AS m FROM t27691_u) z
+) l ORDER BY 1, 2;
+----
+1 1 20
+2 2 20
+2 2 20
+
 statement ok
 DROP TABLE t27691;
 
@@ -4801,3 +4814,79 @@ DROP TABLE t27691_i;
 
 statement ok
 DROP TABLE t27691_u;
+
+# An equality on an expression of the subquery's columns is one group for each
+# value of the expression, not for each value of the columns.
+# See https://github.com/apache/datafusion/issues/26014
+statement ok
+CREATE TABLE d26014 (day DATE, k INT) AS VALUES ('2026-12-01', 1), ('2026-12-02', 2);
+
+statement ok
+CREATE TABLE e26014 (ts TIMESTAMP, s TEXT, kind INT, v INT) AS VALUES
+  ('2026-12-01 01:00:00', 'a', 1, 5), ('2026-12-01 02:00:00', 'A', 1, 7), ('2026-12-03 00:00:00', 'b', 2, 9);
+
+query III
+SELECT d.k, (SELECT count(*) FROM e26014 e WHERE CAST(e.ts AS DATE) = d.day),
+  (SELECT sum(e.v) FROM e26014 e WHERE CAST(e.ts AS DATE) = d.day)
+FROM d26014 d ORDER BY d.k;
+----
+1 2 12
+2 0 NULL
+
+query II
+SELECT d.k, (SELECT count(*) FROM e26014 e WHERE date_trunc('day', e.ts) = CAST(d.day AS TIMESTAMP) AND upper(e.s) = 'A')
+FROM d26014 d ORDER BY d.k;
+----
+1 2
+2 0
+
+# Two such equalities, the other condition first: it keeps `10 / (v - 9)` from a division by zero.
+query II
+SELECT d.k, (SELECT count(*) FROM e26014 e WHERE e.v < 9 AND 10 / (e.v - 9) = -3 - d.k AND CAST(e.ts AS DATE) = d.day)
+FROM d26014 d ORDER BY d.k;
+----
+1 0
+2 0
+
+# In a derived table that is joined.
+query II
+SELECT d.k, l.n FROM d26014 d CROSS JOIN LATERAL (
+  SELECT g.n FROM (
+    SELECT e.kind, count(*) AS n FROM e26014 e WHERE CAST(e.ts AS DATE) = d.day GROUP BY e.kind
+  ) g JOIN d26014 o ON o.k = g.kind
+) l;
+----
+1 2
+
+# DISTINCT of a lateral join.
+query II
+SELECT d.k, l.kind FROM d26014 d CROSS JOIN LATERAL (
+  SELECT DISTINCT e.kind FROM e26014 e WHERE CAST(e.ts AS DATE) = d.day
+) l;
+----
+1 1
+
+# A volatile expression has no one value for a row.
+query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
+SELECT d.k, (SELECT count(*) FROM e26014 e WHERE e.v + CAST(random() * 0 AS INT) = d.k) FROM d26014 d;
+
+# A condition other than `=` puts a row into the groups of several outer rows, so
+# a DISTINCT below a lateral join would give it more than once.
+statement error OuterReferenceColumn
+SELECT d.k, l.kind FROM d26014 d CROSS JOIN LATERAL (
+  SELECT DISTINCT e.kind FROM e26014 e WHERE e.v > d.k
+) l;
+
+# One that reads the outer row alone leaves the groups as they are.
+query II
+SELECT d.k, l.kind FROM d26014 d CROSS JOIN LATERAL (
+  SELECT DISTINCT e.kind FROM e26014 e WHERE e.kind = d.k AND d.k < 2
+) l;
+----
+1 1
+
+statement ok
+DROP TABLE d26014;
+
+statement ok
+DROP TABLE e26014;

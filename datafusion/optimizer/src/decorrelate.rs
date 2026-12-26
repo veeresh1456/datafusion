@@ -27,8 +27,8 @@ use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::{collect_subquery_cols, conjunction, split_conjunction};
 use datafusion_expr::{
     Aggregate, BinaryExpr, Cast, Distinct, EmptyRelation, Expr, ExprSchemable, FetchType,
-    LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCtePlan, Operator,
-    SkipType, Window, expr, lit,
+    Filter, LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCtePlan,
+    Operator, SkipType, Window, expr, lit,
 };
 
 /// This struct rewrite the sub query plan by pull up the correlated
@@ -107,6 +107,10 @@ pub struct PullUpCorrelatedExpr {
     /// `f_down`'s `Limit` arm reads it: a `Limit` is only dropped from an
     /// `EXISTS` subquery when this holds for every node above it.
     depends_only_on_input_having_rows_above: Vec<bool>,
+    /// For each node on that same path, whether it groups its input's rows: an
+    /// `Aggregate`, a `Distinct` or a `Window`. One entry per node, pushed and
+    /// popped with [`Self::column_refs_above`].
+    groups_rows_above: Vec<bool>,
     /// What the pull up had gathered outside each `SubqueryAlias` around the node
     /// it is visiting, outermost first. Inside the alias it starts anew: the
     /// tables there have names that mean other tables, or none, outside it.
@@ -137,6 +141,7 @@ impl PullUpCorrelatedExpr {
             correlated_filters: Vec::new(),
             column_refs_above: Vec::new(),
             depends_only_on_input_having_rows_above: Vec::new(),
+            groups_rows_above: Vec::new(),
             outer_scopes: Vec::new(),
         }
     }
@@ -202,6 +207,10 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
         self.column_refs_above.push(column_refs);
         self.depends_only_on_input_having_rows_above
             .push(depends_only_on_input_having_rows(&plan));
+        self.groups_rows_above.push(matches!(
+            plan,
+            LogicalPlan::Aggregate(_) | LogicalPlan::Distinct(_) | LogicalPlan::Window(_)
+        ));
         if matches!(plan, LogicalPlan::SubqueryAlias(_)) {
             let mut outside = RelationScope::default();
             self.swap_scope(&mut outside);
@@ -327,6 +336,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                         // is gone, so only one entry must remain pushed.
                         self.column_refs_above.pop();
                         self.depends_only_on_input_having_rows_above.pop();
+                        self.groups_rows_above.pop();
                         let mut t = self.f_down((*limit.input).clone())?;
                         t.transformed = true;
                         Ok(t)
@@ -403,6 +413,18 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
         // `column_refs_above` holds only the nodes strictly above `plan`.
         self.column_refs_above.pop();
         self.depends_only_on_input_having_rows_above.pop();
+        self.groups_rows_above.pop();
+        let rows_are_grouped = self.groups_rows_above.contains(&true);
+        // An aggregate below keeps its count bug handling, which knows only the
+        // nodes the query wrote.
+        let plan = match plan {
+            LogicalPlan::Filter(filter)
+                if rows_are_grouped && !self.pulled_up_scalar_agg =>
+            {
+                LogicalPlan::Filter(with_correlation_keys(filter)?)
+            }
+            plan => plan,
+        };
 
         // A node that null-extends or regroups rows can put a NULL back into
         // a column that a correlated filter below it rejected, so the filters
@@ -415,7 +437,10 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             LogicalPlan::Filter(plan_filter) => {
                 let subquery_filter_exprs = split_conjunction(&plan_filter.predicate);
                 for &expr in subquery_filter_exprs.iter().filter(|e| e.contains_outer()) {
-                    self.can_pull_over_aggregation &= can_pullup_over_aggregation(expr);
+                    if rows_are_grouped {
+                        self.can_pull_over_aggregation &=
+                            is_grouping_equality(expr, plan_filter.input.schema());
+                    }
                     self.can_extend_partition_by &=
                         is_partitionable_equality(expr, plan_filter.input.schema());
                 }
@@ -536,9 +561,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     }
                 }
             }
-            LogicalPlan::Projection(projection)
-                if self.in_predicate_opt.is_some() || self.has_join_filters() =>
-            {
+            LogicalPlan::Projection(projection) if self.pulls_up_through() => {
                 let mut local_correlated_cols = BTreeSet::new();
                 collect_local_correlated_cols(
                     &plan,
@@ -581,9 +604,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                 }
                 Ok(Transformed::yes(new_plan))
             }
-            LogicalPlan::Aggregate(aggregate)
-                if self.in_predicate_opt.is_some() || self.has_join_filters() =>
-            {
+            LogicalPlan::Aggregate(aggregate) if self.pulls_up_through() => {
                 // A pulled up scalar aggregate below gives no row for unmatched
                 // outer rows, so this aggregate would see an empty input. Stop
                 // the rewrite here, since rebuilding the nodes above can fail
@@ -593,11 +614,19 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     return Ok(Transformed::new(plan, false, TreeNodeRecursion::Stop));
                 }
                 // If the aggregation is from a distinct it will not change the result for
-                // exists/in subqueries so we can still pull up all predicates.
-                let is_distinct = aggregate.aggr_expr.is_empty();
-                if !is_distinct {
-                    self.can_pull_up = self.can_pull_up && self.can_pull_over_aggregation;
-                }
+                // exists/in subqueries so we can still pull up all predicates. A
+                // lateral join gives each row it leaves.
+                let can_pull_over = if !aggregate.aggr_expr.is_empty() {
+                    self.can_pull_over_aggregation
+                } else {
+                    self.exists_sub_query
+                        || self.in_predicate_opt.is_some()
+                        || self.join_filters.iter().all(|filter| {
+                            !filter.any_column_refs()
+                                || is_grouping_equality(filter, aggregate.input.schema())
+                        })
+                };
+                self.can_pull_up = self.can_pull_up && can_pull_over;
                 let mut local_correlated_cols = BTreeSet::new();
                 collect_local_correlated_cols(
                     &plan,
@@ -793,8 +822,7 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             }
             // `f_down` checked that the pulled up filters do not read an
             // unnested column.
-            LogicalPlan::Unnest(_) => self.pass_through_pulled_up_cols(plan),
-            LogicalPlan::Join(_) | LogicalPlan::AsOfJoin(_) => {
+            LogicalPlan::Unnest(_) | LogicalPlan::Join(_) | LogicalPlan::AsOfJoin(_) => {
                 // A regrouped aggregate below gives no row for an outer row
                 // without a match, where the aggregate gave one. `IN` and the
                 // `EXISTS` retry run without count bug handling, so
@@ -833,13 +861,11 @@ impl PullUpCorrelatedExpr {
         );
     }
 
-    /// Whether a filter was pulled up so far, in any scope.
-    fn has_join_filters(&self) -> bool {
+    /// Whether a filter goes up through the node being visited, or the `IN`
+    /// predicate reads its output. A filter of another relation does not.
+    fn pulls_up_through(&self) -> bool {
         !self.join_filters.is_empty()
-            || self
-                .outer_scopes
-                .iter()
-                .any(|scope| !scope.join_filters.is_empty())
+            || (self.in_predicate_opt.is_some() && self.outer_scopes.is_empty())
     }
 
     /// Keeps the correlated expressions below `plan` where they are. The caller
@@ -1181,37 +1207,106 @@ fn collides_with_existing(exprs: &[Expr], candidate: &Expr) -> bool {
         .any(|expr| expr.schema_name().to_string() == candidate_name)
 }
 
-fn can_pullup_over_aggregation(expr: &Expr) -> bool {
-    split_column_equality(expr).is_some()
+/// Gives each `<expr>` over the subquery's columns that `filter` compares with
+/// the outer row, `CAST(ts AS DATE) = outer.day`, a column of its own below it.
+///
+/// A node above that groups rows then groups by that column, so the rows of one
+/// day are one group. By the columns in `<expr>` each `ts` would be a group, and
+/// one outer row would match them all, see
+/// <https://github.com/apache/datafusion/issues/26014>.
+fn with_correlation_keys(filter: Filter) -> Result<Filter> {
+    let schema = filter.input.schema();
+    let mut keys = vec![];
+    let mut last_key = 0;
+    let (mut correlated, mut local) = (vec![], vec![]);
+    for expr in split_conjunction(&filter.predicate) {
+        if !expr.contains_outer() {
+            local.push(expr.clone());
+            continue;
+        }
+        let equality = split_correlated_equality(expr)
+            .filter(|(key, _)| !keeps_values_apart(key, schema) && is_computable(key));
+        let Some((key, outer)) = equality else {
+            correlated.push(expr.clone());
+            continue;
+        };
+        let name = loop {
+            last_key += 1;
+            let name = format!("__correlation_key_{last_key}");
+            if !schema.has_column_with_unqualified_name(&name) {
+                break name;
+            }
+        };
+        correlated.push(Expr::Column(Column::new_unqualified(&name)).eq(outer.clone()));
+        keys.push(key.clone().alias(name));
+    }
+    let Some(correlated) = conjunction(correlated).filter(|_| !keys.is_empty()) else {
+        return Ok(filter);
+    };
+
+    let columns = schema.columns().into_iter().map(Expr::Column);
+    let output = columns.chain(keys).collect::<Vec<_>>();
+    // The other conditions come first: they may keep `<expr>` from an error.
+    let mut input = LogicalPlanBuilder::new_from_arc(Arc::clone(&filter.input));
+    if let Some(local) = conjunction(local) {
+        input = input.filter(local)?;
+    }
+    Filter::try_new(correlated, Arc::new(input.project(output)?.build()?))
 }
 
-/// Whether partitioning by the columns of `expr` keeps the rows `expr` matches
-/// for one outer row in one partition. That holds for `col = <expr>` or
-/// `<expr> = col`, where:
+/// Whether `expr` gives a row the same value each time, by the row alone.
+fn is_computable(expr: &Expr) -> bool {
+    !expr.is_volatile()
+        && !expr
+            .exists(|e| {
+                Ok(matches!(
+                    e,
+                    Expr::ScalarSubquery(_)
+                        | Expr::Exists(_)
+                        | Expr::InSubquery(_)
+                        | Expr::SetComparison(_)
+                ))
+            })
+            .expect("exists closure is infallible")
+}
+
+/// Whether grouping by the column of `expr` keeps the rows `expr` matches for one
+/// outer row in one group. That holds for `col = <expr>` or `<expr> = col`, where:
 /// - `<expr>` reads no subquery column and is not volatile.
-/// - `col` has no float leaf, because `-0.0 = 0.0` holds but a partition
-///   keeps the two apart.
-/// - `col` is cast only by a cast that keeps distinct values distinct. A lossy
-///   cast lets several `col` values match one outer row, see #26014.
-fn is_partitionable_equality(expr: &Expr, schema: &DFSchema) -> bool {
-    let Some((col_side, other)) = split_column_equality(expr) else {
-        return false;
-    };
-    let (col, cast_to) = match col_side {
-        Expr::Cast(Cast { expr, field }) => (&**expr, Some(field.data_type())),
-        _ => (col_side, None),
-    };
-    let Ok(col_type) = col.get_type(schema) else {
-        return false;
-    };
-    !other.is_volatile()
-        && !has_float_leaf(&col_type)
-        && cast_to.is_none_or(|to| is_injective_cast(&col_type, to))
+/// - `col` is cast only by a cast that keeps distinct values distinct.
+fn is_grouping_equality(expr: &Expr, schema: &DFSchema) -> bool {
+    split_correlated_equality(expr).is_some_and(|(col_side, other)| {
+        !other.is_volatile() && keeps_values_apart(col_side, schema)
+    })
 }
 
-/// Splits `col = <expr>` or `<expr> = col` into the subquery column side, a
-/// column or a cast of one, and the other side, which reads no subquery column.
-fn split_column_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
+/// [`is_grouping_equality`] for the partitions of a window. `col` has no float
+/// leaf, because `-0.0 = 0.0` holds but a partition keeps the two apart.
+fn is_partitionable_equality(expr: &Expr, schema: &DFSchema) -> bool {
+    is_grouping_equality(expr, schema)
+        && split_correlated_equality(expr)
+            .and_then(|(col_side, _)| col_side.get_type(schema).ok())
+            .is_some_and(|col_type| !has_float_leaf(&col_type))
+}
+
+/// Whether `expr` is a column, or a cast of one that gives distinct values
+/// distinct results.
+fn keeps_values_apart(expr: &Expr, schema: &DFSchema) -> bool {
+    match expr {
+        Expr::Column(_) => true,
+        Expr::Cast(Cast { expr, field }) => {
+            matches!(&**expr, Expr::Column(_))
+                && expr
+                    .get_type(schema)
+                    .is_ok_and(|from| is_injective_cast(&from, field.data_type()))
+        }
+        _ => false,
+    }
+}
+
+/// Splits `<inner> = <expr>` or `<expr> = <inner>` into the side that reads only
+/// the subquery's columns and the other side, which reads none of them.
+fn split_correlated_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
     let Expr::BinaryExpr(BinaryExpr {
         left,
         op: Operator::Eq,
@@ -1222,13 +1317,8 @@ fn split_column_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
     };
     [(&**left, &**right), (&**right, &**left)]
         .into_iter()
-        .find(|(col_side, other)| {
-            let is_col = match col_side {
-                Expr::Column(_) => true,
-                Expr::Cast(Cast { expr, .. }) => matches!(&**expr, Expr::Column(_)),
-                _ => false,
-            };
-            is_col && !other.any_column_refs()
+        .find(|(inner, other)| {
+            inner.any_column_refs() && !inner.contains_outer() && !other.any_column_refs()
         })
 }
 

@@ -12,7 +12,7 @@ use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use arrow::compute::kernels::cmp::eq;
 use arrow::compute::{and, nullif, sum};
 use arrow::datatypes::{
-    DataType, Field, Float16Type, Float32Type, Float64Type, Schema, SchemaRef, TimeUnit,
+    DataType, Field, Float32Type, Float64Type, Schema, SchemaRef, TimeUnit,
 };
 use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
@@ -33,7 +33,7 @@ use object_store::{ObjectMeta, ObjectStore};
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::parquet_to_arrow_schema;
-use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as PhysicalType};
+use parquet::basic::{ColumnOrder, SortOrder, Type as PhysicalType};
 use parquet::file::metadata::{
     PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
     RowGroupMetaData, SortingColumn,
@@ -109,12 +109,13 @@ pub(crate) fn has_untrusted_byte_array_stats<'a>(
 }
 
 /// Whether the file stores the column as a float, whatever Arrow type it is read
-/// as. A Float16 is stored as fixed bytes.
+/// as. A Float16 isn't one here: [`has_untrusted_min_max_order`] already drops its
+/// bounds.
 pub(crate) fn is_float_column(column: &ColumnDescriptor) -> bool {
     matches!(
         column.physical_type(),
         PhysicalType::FLOAT | PhysicalType::DOUBLE
-    ) || column.logical_type_ref() == Some(&LogicalType::Float16)
+    )
 }
 
 /// Nulls the maximums of a float column that a NaN may exceed.
@@ -133,23 +134,22 @@ pub(crate) fn mask_maxes_below_nan(
     nullif(values.as_ref(), &mask).ok()
 }
 
-/// Nulls the minimums of a float column that are NaN, unless the file counts its
-/// NaNs: then every value is one. A writer that doesn't count them may have put a
-/// NaN there beside smaller values.
-pub(crate) fn mask_nan_mins(
-    values: &ArrayRef,
-    has_nan: impl IntoIterator<Item = Option<bool>>,
-) -> Option<ArrayRef> {
-    let is_nan = |row| match values.data_type() {
-        DataType::Float16 => values.as_primitive::<Float16Type>().value(row).is_nan(),
-        DataType::Float32 => values.as_primitive::<Float32Type>().value(row).is_nan(),
-        DataType::Float64 => values.as_primitive::<Float64Type>().value(row).is_nan(),
-        _ => true,
-    };
-    let mask = has_nan
-        .into_iter()
-        .zip(0..values.len())
-        .map(|(has_nan, row)| Some(has_nan.is_none() && is_nan(row)))
+/// Nulls the minimums of a float column that are NaN. They should say that every
+/// value is one, but not every writer keeps to that: smaller values may stand
+/// beside it.
+pub(crate) fn mask_nan_mins(values: &ArrayRef) -> Option<ArrayRef> {
+    let mask = (0..values.len())
+        .map(|row| {
+            Some(match values.data_type() {
+                DataType::Float32 => {
+                    values.as_primitive::<Float32Type>().value(row).is_nan()
+                }
+                DataType::Float64 => {
+                    values.as_primitive::<Float64Type>().value(row).is_nan()
+                }
+                _ => true,
+            })
+        })
         .collect::<BooleanArray>();
     nullif(values.as_ref(), &mask).ok()
 }

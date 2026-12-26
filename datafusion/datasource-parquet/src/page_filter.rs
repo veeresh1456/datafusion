@@ -811,7 +811,7 @@ impl PruningStatistics for PagesPruningStatistics<'_> {
             .data_page_mins(self.page_index, [&self.row_group_index])
         {
             Ok(min_values) => match &self.has_nan {
-                Some(has_nan) => mask_nan_mins(&min_values, has_nan.iter().copied()),
+                Some(_) => mask_nan_mins(&min_values),
                 None => Some(min_values),
             },
             Err(e) => {
