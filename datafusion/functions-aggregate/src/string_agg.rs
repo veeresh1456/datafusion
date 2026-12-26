@@ -549,7 +549,7 @@ impl Accumulator for SimpleStringAggAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::LargeStringArray;
+    use arrow::array::{Array, LargeStringArray};
     use arrow::compute::SortOptions;
     use arrow::datatypes::{Fields, Schema};
     use datafusion_physical_expr::expressions::Column;
