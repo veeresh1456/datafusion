@@ -11,7 +11,7 @@ use std::iter::once;
 use std::sync::Arc;
 
 use crate::dml::CopyTo;
-use crate::expr::{Alias, PlannedReplaceSelectItem, Sort as SortExpr};
+use crate::expr::{Alias, Cast, PlannedReplaceSelectItem, Sort as SortExpr, TryCast};
 use crate::expr_rewriter::{
     ColumnNormalizer, coerce_plan_expr_for_schema, normalize_col,
     normalize_col_with_schemas_and_ambiguity_check, normalize_cols, normalize_sorts,
@@ -42,7 +42,7 @@ use crate::logical_plan::information_schema::ColumnsDetail;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion_common::display::ToStringifiedPlan;
 use datafusion_common::file_options::file_type::FileType;
-use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::metadata::{FieldMetadata, written_name_metadata};
 use datafusion_common::{
     Column, Constraints, DFSchema, DFSchemaRef, FunctionalDependencies, NullEquality,
     Result, ScalarValue, TableReference, ToDFSchema, UnnestOptions, exec_err,
@@ -775,6 +775,22 @@ impl LogicalPlanBuilder {
             Some(schema),
         )
         .map(Self::new)
+    }
+
+    /// Apply a SQL `SELECT` list, in which two outputs may have one name: the later
+    /// one gets a name of its own and keeps the one the query wrote in its metadata,
+    /// see [`written_name`](datafusion_common::metadata::written_name). In a set
+    /// expression, `schema` is that of its left side, as in
+    /// [`Self::project_with_validation_and_schema`].
+    pub fn project_select_list(
+        self,
+        expr: impl IntoIterator<Item = impl Into<SelectExpr>>,
+        schema: Option<&DFSchemaRef>,
+    ) -> Result<Self> {
+        let plan = Arc::unwrap_or_clone(self.plan);
+        let expr = expr.into_iter().map(|e| (e, true));
+        let expr = projection_exprs(&plan, expr, schema)?;
+        project_unique(plan, name_repeated_exprs(expr)).map(Self::new)
     }
 
     /// Select the given column indices
@@ -2241,10 +2257,26 @@ fn project_with_validation(
     expr: impl IntoIterator<Item = (impl Into<SelectExpr>, bool)>,
     schema: Option<&DFSchemaRef>,
 ) -> Result<LogicalPlan> {
+    let projected_expr = projection_exprs(&plan, expr, schema)?;
+    project_unique(plan, projected_expr)
+}
+
+/// Creates a projection of expressions that no two may have one name.
+fn project_unique(plan: LogicalPlan, expr: Vec<Expr>) -> Result<LogicalPlan> {
+    validate_unique_names("Projections", expr.iter())?;
+    Projection::try_new(expr, Arc::new(plan)).map(LogicalPlan::Projection)
+}
+
+/// The expressions of a projection of `plan`: wildcards expanded, columns found.
+fn projection_exprs(
+    plan: &LogicalPlan,
+    expr: impl IntoIterator<Item = (impl Into<SelectExpr>, bool)>,
+    schema: Option<&DFSchemaRef>,
+) -> Result<Vec<Expr>> {
     let mut projected_expr = vec![];
     let mut has_wildcard = false;
-    let mut normalizer = ColumnNormalizer::new(&plan);
-    let columnizer = Columnizer::new(&plan);
+    let mut normalizer = ColumnNormalizer::new(plan);
+    let columnizer = Columnizer::new(plan);
     for (e, validate) in expr {
         let mut push_validated = |e: Expr| -> Result<()> {
             if validate {
@@ -2257,7 +2289,7 @@ fn project_with_validation(
         match e.into() {
             SelectExpr::Wildcard(opt) => {
                 has_wildcard = true;
-                let expanded = expand_wildcard(plan.schema(), &plan, Some(&opt))?;
+                let expanded = expand_wildcard(plan.schema(), plan, Some(&opt))?;
                 apply_replace(expanded, opt.replace.as_ref())?
                     .into_iter()
                     .try_for_each(push_validated)?;
@@ -2291,11 +2323,82 @@ fn project_with_validation(
         }
     }
 
-    validate_unique_names("Projections", projected_expr.iter())?;
+    Ok(projected_expr)
+}
 
-    // `columnizer` borrows `plan`, which moves into the projection below.
-    drop(columnizer);
-    Projection::try_new(projected_expr, Arc::new(plan)).map(LogicalPlan::Projection)
+/// Gives an expression that has the name of another a name of its own, with the one
+/// the query wrote in its metadata. Columns of one name from two tables are apart by
+/// their tables, and stay as they are.
+fn name_repeated_exprs(exprs: Vec<Expr>) -> Vec<Expr> {
+    let schema_names = exprs
+        .iter()
+        .map(|expr| expr.schema_name().to_string())
+        .collect::<Vec<_>>();
+    let mut same_name = HashMap::<&str, usize>::with_capacity(exprs.len());
+    for name in &schema_names {
+        *same_name.entry(name).or_default() += 1;
+    }
+    // The tables that have a column of a name, `None` for an expression.
+    let mut taken = HashMap::<String, Vec<Option<TableReference>>>::new();
+    let mut keeps_name = Vec::with_capacity(exprs.len());
+    for (expr, schema_name) in exprs.iter().zip(&schema_names) {
+        let (relation, name) = expr.qualified_name();
+        let keeps = match taken.get(&name) {
+            Some(tables) => {
+                relation.is_some()
+                    && !tables.contains(&None)
+                    && !tables.contains(&relation)
+            }
+            // A cast's own name is its operand's with the table, `t.v`.
+            None => same_name[schema_name.as_str()] == 1 || name == written_as(expr),
+        };
+        if keeps {
+            taken.entry(name).or_default().push(relation);
+        }
+        keeps_name.push(keeps);
+    }
+    if keeps_name.iter().all(|keeps| *keeps) {
+        return exprs;
+    }
+
+    let mut counts = HashMap::<String, usize>::new();
+    exprs
+        .into_iter()
+        .zip(keeps_name)
+        .map(|(expr, keeps)| {
+            if keeps {
+                return expr;
+            }
+            let written = written_as(&expr);
+            let count = counts.entry(written.clone()).or_default();
+            let name = loop {
+                *count += 1;
+                let name = format!("{written}:{count}");
+                if !taken.contains_key(&name) {
+                    break name;
+                }
+            };
+            taken.insert(name.clone(), vec![None]);
+            let written = written_name_metadata(&name, &written);
+            let (expr, metadata) = match expr {
+                Expr::Alias(Alias { expr, metadata, .. }) => (*expr, metadata),
+                expr => (expr, None),
+            };
+            let metadata =
+                FieldMetadata::merge_options(metadata.as_ref(), Some(&written));
+            expr.alias_with_metadata(name, metadata)
+        })
+        .collect()
+}
+
+/// The name of `expr` in a query's result: a cast has its operand's.
+fn written_as(expr: &Expr) -> String {
+    match expr {
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) => {
+            written_as(expr)
+        }
+        expr => expr.qualified_name().1,
+    }
 }
 
 /// Applies a wildcard's REPLACE statement, if it has one, to the columns the

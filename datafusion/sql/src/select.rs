@@ -1288,16 +1288,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         self.validate_schema_satisfies_exprs(input.schema(), &plain_exprs)?;
 
         // When inside a set expression, pass the left-most schema so
-        // that expressions get aliased to match, avoiding duplicate
-        // name errors from expressions like `count(*), count(*)`.
-        let builder = LogicalPlanBuilder::from(input);
-        if let Some(left_schema) = set_expr_left_schema {
-            builder
-                .project_with_validation_and_schema(expr, &left_schema)?
-                .build()
-        } else {
-            builder.project(expr)?.build()
-        }
+        // that expressions get aliased to match.
+        LogicalPlanBuilder::from(input)
+            .project_select_list(expr, set_expr_left_schema.as_ref())?
+            .build()
     }
 
     /// Create an aggregate plan.

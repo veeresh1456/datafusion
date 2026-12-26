@@ -225,6 +225,36 @@ pub fn merge_metadata_for_union<'a>(
         })
 }
 
+/// Key prefix of [`written_name`]'s metadata, before the field's own name.
+const WRITTEN_NAME_PREFIX: &str = "datafusion.written_name:";
+
+/// The name a query wrote for `field`.
+///
+/// A `SELECT` list may give one name to two outputs, but a schema can't. The later
+/// output then has a name of its own (`v:1`), and [`written_name_metadata`] says that
+/// the query wrote `v`. The metadata holds for that name only: a field keeps its
+/// metadata when it gets another name, by `AS` or a column list, which is then the
+/// written one.
+pub fn written_name(field: &Field) -> &str {
+    // The key is built only for a field that has metadata at all.
+    if field.metadata().is_empty() {
+        return field.name();
+    }
+    field
+        .metadata()
+        .get(&format!("{WRITTEN_NAME_PREFIX}{}", field.name()))
+        .unwrap_or(field.name())
+}
+
+/// The metadata of a field called `name` that a query wrote as `written`, see
+/// [`written_name`].
+pub fn written_name_metadata(name: &str, written: &str) -> FieldMetadata {
+    FieldMetadata::from(BTreeMap::from([(
+        format!("{WRITTEN_NAME_PREFIX}{name}"),
+        written.to_string(),
+    )]))
+}
+
 /// Literal metadata
 ///
 /// Stores metadata associated with a literal expressions
