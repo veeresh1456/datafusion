@@ -35,8 +35,8 @@ use datafusion_expr::expr_rewriter::{
 };
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
-    conjunction, expr_as_column_expr, expr_to_columns, find_aggregate_exprs,
-    find_window_exprs, split_conjunction_owned,
+    conjunction, expr_as_column_expr, find_aggregate_exprs, find_window_exprs,
+    split_conjunction_owned,
 };
 use datafusion_expr::{
     Aggregate, Expr, Filter, GroupingSet, LogicalPlan, LogicalPlanBuilder,
@@ -1174,8 +1174,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     window_span,
                 )?;
 
-                let mut using_columns = HashSet::new();
-                expr_to_columns(&filter_expr, &mut using_columns)?;
+                // A key of a RIGHT or FULL JOIN stays ambiguous without its table
+                let mut using_columns = plan.using_columns()?;
+                using_columns.retain(|keys| {
+                    !keys.iter().any(|c| planner_context.is_right_or_full_key(c))
+                });
                 let mut schema_stack: Vec<Vec<&DFSchema>> =
                     vec![vec![plan.schema()], fallback_schemas];
                 for sc in planner_context.outer_schemas_iter() {
@@ -1189,7 +1192,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         .map(|sc| sc.as_slice())
                         .collect::<Vec<&[&DFSchema]>>()
                         .as_slice(),
-                    &[using_columns],
+                    &using_columns,
                 )?;
 
                 Ok(LogicalPlan::Filter(Filter::try_new(

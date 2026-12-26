@@ -77,17 +77,29 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 return Ok(Expr::Column(column));
             }
 
-            // Check the outer query schema
-            for outer in planner_context.outer_schemas_iter() {
-                outer.check_written_once(None, &normalize_ident)?;
-                if let Ok((qualifier, field)) =
-                    outer.qualified_field_with_unqualified_name(normalize_ident.as_str())
-                {
-                    // Found an exact match on a qualified name in the outer plan schema, so this is an outer reference column
+            // A name that two columns have here is still this query's: a key of
+            // `JOIN .. USING` gets its table later, any other is refused then.
+            let here = schema.columns_with_unqualified_name(&normalize_ident);
+            // Else it is the nearest outer query's that has it
+            let outer = planner_context.outer_schemas_iter().find(|outer| {
+                outer.has_column_with_unqualified_name(&normalize_ident)
+                    || outer.check_written_once(None, &normalize_ident).is_err()
+            });
+            if let Some(outer) = outer {
+                if here.is_empty() {
+                    outer.check_written_once(None, &normalize_ident)?;
+                    let (qualifier, field) =
+                        outer.qualified_field_with_unqualified_name(&normalize_ident)?;
                     return Ok(Expr::OuterReferenceColumn(
                         Arc::clone(field),
                         Column::from((qualifier, field)),
                     ));
+                }
+                if here.iter().any(|c| planner_context.is_right_or_full_key(c)) {
+                    return not_impl_err!(
+                        "In a subquery, the key {normalize_ident} of a RIGHT or FULL JOIN .. USING \
+                         without its table, such as coalesce(a.{normalize_ident}, b.{normalize_ident})"
+                    );
                 }
             }
 

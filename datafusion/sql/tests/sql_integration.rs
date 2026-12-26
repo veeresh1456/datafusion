@@ -908,6 +908,12 @@ fn select_repeated_name_used() {
         "SELECT CAST(p.id AS TEXT) AS id, q.id FROM person p, person q ORDER BY id + 0",
         "SELECT -id FROM person p, person q",
         "SELECT 1 FROM person p, person q WHERE -id > 0",
+        // Also where an outer query has one column of the name.
+        "SELECT id FROM person WHERE EXISTS (SELECT 1 FROM person p, person q WHERE id = 5)",
+        "SELECT id FROM person WHERE EXISTS (SELECT 1 FROM person p JOIN person q ON id = 5)",
+        "SELECT id FROM person WHERE id IN (SELECT id FROM person p, person q)",
+        "SELECT id FROM person WHERE EXISTS (SELECT 1 FROM person p, person q WHERE EXISTS \
+         (SELECT 1 FROM orders WHERE order_id = id))",
     ] {
         let err = logical_plan(sql).expect_err(sql).strip_backtrace();
         assert!(
@@ -939,6 +945,64 @@ fn select_repeated_name_used() {
     ] {
         logical_plan(sql).expect(sql);
     }
+}
+
+/// A name that a subquery's own tables have is its own, though an outer query has it too.
+#[test]
+fn subquery_name_is_its_own() {
+    let plan = logical_plan(
+        "SELECT id FROM person WHERE id IN \
+         (SELECT id FROM person p JOIN person q USING (id) WHERE id > 5 GROUP BY id)",
+    )
+    .unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: person.id
+      Filter: person.id IN (<subquery>)
+        Subquery:
+          Projection: p.id
+            Aggregate: groupBy=[[p.id]], aggr=[[]]
+              Filter: p.id > Int64(5)
+                Inner Join: Using p.id = q.id
+                  SubqueryAlias: p
+                    TableScan: person
+                  SubqueryAlias: q
+                    TableScan: person
+        TableScan: person
+    "
+    );
+    // The FROM clause that a LATERAL is in comes before the outer query.
+    let plan = logical_plan(
+        "SELECT id FROM person WHERE EXISTS (SELECT 1 FROM person p, \
+         LATERAL (SELECT order_id FROM orders WHERE order_id = id) o)",
+    )
+    .unwrap();
+    assert_snapshot!(
+        plan,
+        @r"
+    Projection: person.id
+      Filter: EXISTS (<subquery>)
+        Subquery:
+          Projection: Int64(1)
+            Cross Join:
+              SubqueryAlias: p
+                TableScan: person
+              SubqueryAlias: o
+                Subquery:
+                  Projection: orders.order_id
+                    Filter: orders.order_id = outer_ref(p.id)
+                      TableScan: orders
+        TableScan: person
+    "
+    );
+    // The left side's id is NULL for a row that only the right side has.
+    let err = logical_plan(
+        "SELECT id FROM person WHERE id IN \
+         (SELECT id FROM person p FULL JOIN person q USING (id))",
+    )
+    .unwrap_err();
+    assert!(matches!(err, DataFusionError::NotImplemented(_)), "{err}");
 }
 
 /// In ORDER BY a bare name is an output's, and a name inside an expression a column's
