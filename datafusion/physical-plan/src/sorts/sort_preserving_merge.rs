@@ -13,13 +13,17 @@ use crate::limit::LimitStream;
 use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use crate::projection::{ProjectionExec, make_with_child, update_ordering};
 use crate::sorts::streaming_merge::StreamingMergeBuilder;
+use crate::spill::spilled_row_sizes::column_bytes;
+use crate::spill::{gc_view_arrays, get_record_batch_memory_size};
 use crate::statistics::{ChildStats, StatisticsArgs};
+use crate::stream::RecordBatchStreamAdapter;
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     ExecutionPlanProperties, Partitioning, PlanProperties, ReplaceChildrenOptions,
     SendableRecordBatchStream, Statistics, validate_child_count,
 };
 
+use arrow::array::RecordBatch;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Result, assert_eq_or_internal_err, internal_err};
 use datafusion_execution::TaskContext;
@@ -28,6 +32,7 @@ use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
 
 use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
+use futures::StreamExt;
 use log::{debug, trace};
 
 /// Sort preserving merge execution plan
@@ -176,6 +181,29 @@ impl SortPreservingMergeExec {
         )
         .with_evaluation_type(drive)
         .with_scheduling_type(scheduling)
+    }
+}
+
+/// Compacts `batch`, a merge's output, if it ended before `batch_size` rows and
+/// holds more than [`MAX_BATCH_BYTES`] and than twice what its rows take.
+///
+/// The views of a merged batch, also those in structs and lists, keep the whole
+/// buffers of every input batch that its rows came from. The more batches the
+/// limit in bytes makes of the same rows, the more often an operator that
+/// charges each batch in full, such as a sort of views, would charge them.
+fn compact_cut_batch(batch: RecordBatch, batch_size: usize) -> Result<RecordBatch> {
+    if batch.num_rows() >= batch_size {
+        return Ok(batch);
+    }
+    let held = get_record_batch_memory_size(&batch);
+    if held <= MAX_BATCH_BYTES {
+        return Ok(batch);
+    }
+    let columns = batch.columns().iter();
+    let own: usize = columns.map(|c| column_bytes(c.as_ref())).sum();
+    match held > 2 * own {
+        true => gc_view_arrays(&batch),
+        false => Ok(batch),
     }
 }
 
@@ -370,12 +398,15 @@ impl ExecutionPlan for SortPreservingMergeExec {
                     "Done setting up sender-receiver for SortPreservingMergeExec::execute"
                 );
 
+                let batch_size = context.session_config().batch_size();
+                let metrics = BaselineMetrics::new(&self.metrics, partition);
+                let elapsed_compute = metrics.elapsed_compute().clone();
                 let result = StreamingMergeBuilder::new()
                     .with_streams(receivers)
-                    .with_schema(schema)
+                    .with_schema(Arc::clone(&schema))
                     .with_expressions(&self.expr)
-                    .with_metrics(BaselineMetrics::new(&self.metrics, partition))
-                    .with_batch_size(context.session_config().batch_size())
+                    .with_metrics(metrics)
+                    .with_batch_size(batch_size)
                     // Rows with long values, as `string_agg` makes them, come in
                     // small input batches, and 8,192 of them can be gigabytes
                     .with_max_batch_bytes(Some(MAX_BATCH_BYTES))
@@ -388,7 +419,12 @@ impl ExecutionPlan for SortPreservingMergeExec {
                     "Got stream result from SortPreservingMergeStream::new_from_receivers"
                 );
 
-                Ok(result)
+                let result = result.map(move |batch| {
+                    let batch = batch?;
+                    let _timer = elapsed_compute.timer();
+                    compact_cut_batch(batch, batch_size)
+                });
+                Ok(Box::pin(RecordBatchStreamAdapter::new(schema, result)))
             }
         }
     }
@@ -868,7 +904,7 @@ mod tests {
 
     use arrow::array::{
         ArrayRef, AsArray, Int32Array, Int64Array, RecordBatch, StringArray,
-        TimestampNanosecondArray,
+        StringViewArray, StructArray, TimestampNanosecondArray,
     };
     use arrow::compute::SortOptions;
     use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
@@ -951,6 +987,60 @@ mod tests {
         let inputs = [input(0).collect(), input(1).collect()];
         let sizes = merge_texts(inputs, 1024, (0..4096).collect()).await?;
         assert_eq!(sizes, vec![(1024, 4 << 20); 4]);
+        Ok(())
+    }
+
+    /// Each input is one batch whose views share one buffer of 16 MiB, half of
+    /// them in a struct, as a jsonb value's are. Every output batch, which the
+    /// limit in bytes cuts, has rows of both, and keeps only their bytes.
+    #[tokio::test]
+    async fn cut_batches_of_views_keep_their_own_rows_bytes() -> Result<()> {
+        const TEXT: usize = 256 << 10;
+        let input = |first: i32| {
+            let keys = (0..32).map(move |i| first + 2 * i);
+            let texts = StringArray::from_iter_values(
+                (0..64).map(|i| char::from(b'0' + i).to_string().repeat(TEXT)),
+            );
+            let views = StringViewArray::from(&texts);
+            let nested: ArrayRef = Arc::new(views.slice(32, 32));
+            let field = Arc::new(Field::new("v", DataType::Utf8View, false));
+            RecordBatch::try_from_iter([
+                (
+                    "k",
+                    Arc::new(Int32Array::from_iter_values(keys)) as ArrayRef,
+                ),
+                ("t", Arc::new(views.slice(0, 32)) as ArrayRef),
+                (
+                    "s",
+                    Arc::new(StructArray::from(vec![(field, nested)])) as ArrayRef,
+                ),
+            ])
+        };
+        let inputs = [vec![input(0)?], vec![input(1)?]];
+        let schema = inputs[0][0].schema();
+        let sort = [PhysicalSortExpr::new_default(col("k", &schema)?)].into();
+        let input = TestMemoryExec::try_new_exec(&inputs, schema, None)?;
+        let merge = Arc::new(SortPreservingMergeExec::new(sort, input));
+        let batches = collect(merge, Arc::new(TaskContext::default())).await?;
+
+        assert!(batches.len() >= 3, "{} batches", batches.len());
+        let mut key = 0;
+        for batch in &batches {
+            let own = batch.num_rows() * 2 * TEXT;
+            let held = get_record_batch_memory_size(batch);
+            assert!(held < own + own / 8, "{held} bytes held for {own}");
+            let texts = batch.column(1).as_string_view();
+            let nested = batch.column(2).as_struct().column(0).as_string_view();
+            for row in 0..batch.num_rows() {
+                let all = |text: &str, byte| {
+                    text.len() == TEXT && text.bytes().all(|b| b == byte)
+                };
+                assert!(all(texts.value(row), b'0' + key / 2), "text {key}");
+                assert!(all(nested.value(row), b'P' + key / 2), "nested {key}");
+                key += 1;
+            }
+        }
+        assert_eq!(key, 64);
         Ok(())
     }
 
