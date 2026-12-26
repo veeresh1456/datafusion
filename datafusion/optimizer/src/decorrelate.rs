@@ -28,7 +28,7 @@ use datafusion_expr::utils::{collect_subquery_cols, conjunction, split_conjuncti
 use datafusion_expr::{
     Aggregate, BinaryExpr, Cast, Distinct, EmptyRelation, Expr, ExprSchemable, FetchType,
     Filter, LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCtePlan,
-    Operator, SkipType, Window, expr, lit,
+    Operator, Projection, SkipType, Window, expr, lit,
 };
 
 /// This struct rewrite the sub query plan by pull up the correlated
@@ -115,6 +115,8 @@ pub struct PullUpCorrelatedExpr {
     /// it is visiting, outermost first. Inside the alias it starts anew: the
     /// tables there have names that mean other tables, or none, outside it.
     outer_scopes: Vec<RelationScope>,
+    /// How many columns [`Self::rename_hidden_cols`] has given a name.
+    renamed_cols: usize,
 }
 
 impl Default for PullUpCorrelatedExpr {
@@ -143,6 +145,7 @@ impl PullUpCorrelatedExpr {
             depends_only_on_input_having_rows_above: Vec::new(),
             groups_rows_above: Vec::new(),
             outer_scopes: Vec::new(),
+            renamed_cols: 0,
         }
     }
 
@@ -568,9 +571,13 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                     &self.correlated_subquery_cols_map,
                     &mut local_correlated_cols,
                 );
+                let mut exprs = projection.expr.clone();
+                exprs.extend(
+                    self.rename_hidden_cols(projection, &mut local_correlated_cols)?,
+                );
                 // add missing columns to Projection
                 let mut missing_exprs = self.collect_missing_exprs(
-                    &projection.expr,
+                    &exprs,
                     &local_correlated_cols,
                     projection.input.schema(),
                 )?;
@@ -988,6 +995,59 @@ impl PullUpCorrelatedExpr {
         } else {
             GroupingSetsPullUp::SafeToExtend
         }
+    }
+
+    /// Gives each of `cols` whose name an expression of `projection` has taken,
+    /// `CAST(o.k AS ..)` or `max(o.k) AS k`, a name of its own, in the filters
+    /// that read it too. Returns the expressions the projection has to add.
+    fn rename_hidden_cols(
+        &mut self,
+        projection: &Projection,
+        cols: &mut BTreeSet<Column>,
+    ) -> Result<Vec<Expr>> {
+        let taken = projection
+            .expr
+            .iter()
+            .map(Expr::qualified_name)
+            .collect::<Vec<_>>();
+        let names = cols.clone();
+        let mut renamed = HashMap::new();
+        for col in &names {
+            let hidden = taken.iter().any(|(relation, name)| {
+                relation.is_none() && (*name == col.name || *name == col.flat_name())
+            });
+            if !hidden || projection.expr.contains(&Expr::Column(col.clone())) {
+                continue;
+            }
+            let schema = projection.input.schema();
+            let name = loop {
+                self.renamed_cols += 1;
+                let name = format!("__correlated_col_{}", self.renamed_cols);
+                if !schema.has_column_with_unqualified_name(&name) {
+                    break name;
+                }
+            };
+            renamed.insert(col, Column::new_unqualified(name));
+        }
+        if renamed.is_empty() {
+            return Ok(vec![]);
+        }
+
+        for filters in [&mut self.join_filters, &mut self.correlated_filters] {
+            for filter in filters {
+                *filter = rename_columns(std::mem::take(filter), &renamed)?;
+            }
+        }
+        let new_name = |col: &Column| renamed.get(col).unwrap_or(col).clone();
+        for held in self.correlated_subquery_cols_map.values_mut() {
+            *held = held.iter().map(new_name).collect();
+        }
+        let added = renamed
+            .iter()
+            .map(|(col, new)| Expr::Column((*col).clone()).alias(new.name.clone()))
+            .collect();
+        *cols = names.iter().map(new_name).collect();
+        Ok(added)
     }
 
     fn collect_missing_exprs(
