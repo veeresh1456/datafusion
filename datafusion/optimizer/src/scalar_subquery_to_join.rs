@@ -15,14 +15,13 @@ use crate::utils::evaluates_to_null;
 use crate::{OptimizerConfig, OptimizerRule};
 
 use crate::analyzer::type_coercion::TypeCoercionRewriter;
-use arrow::datatypes::FieldRef;
 use datafusion_common::alias::AliasGenerator;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
 use datafusion_common::{
-    Column, Result, ScalarValue, TableReference, assert_or_internal_err, not_impl_err,
-    plan_err,
+    Column, DFSchema, Result, ScalarValue, TableReference, assert_or_internal_err,
+    not_impl_err, plan_err,
 };
 use datafusion_expr::expr_rewriter::create_col_from_scalar_expr;
 use datafusion_expr::logical_plan::{JoinType, Subquery};
@@ -59,11 +58,13 @@ impl ScalarSubqueryToJoin {
     fn extract_subquery_exprs(
         &self,
         predicate: &Expr,
+        input: &DFSchema,
         alias_gen: &Arc<AliasGenerator>,
         physical_uncorrelated: bool,
     ) -> Result<(Vec<(Subquery, String)>, Expr)> {
         let mut extract = ExtractScalarSubQuery {
             sub_query_info: vec![],
+            input,
             alias_gen,
             physical_uncorrelated,
         };
@@ -98,6 +99,7 @@ impl OptimizerRule for ScalarSubqueryToJoin {
 
                 let (subqueries, mut rewrite_expr) = self.extract_subquery_exprs(
                     &filter.predicate,
+                    filter.input.schema(),
                     config.alias_generator(),
                     physical_uncorrelated,
                 )?;
@@ -163,6 +165,7 @@ impl OptimizerRule for ScalarSubqueryToJoin {
                 for (idx, expr) in projection.expr.iter().enumerate() {
                     let (subqueries, rewrite_expr) = self.extract_subquery_exprs(
                         expr,
+                        projection.input.schema(),
                         config.alias_generator(),
                         physical_uncorrelated,
                     )?;
@@ -256,6 +259,8 @@ fn contains_scalar_subquery_to_rewrite(expr: &Expr, physical_uncorrelated: bool)
 
 struct ExtractScalarSubQuery<'a> {
     sub_query_info: Vec<(Subquery, String)>,
+    /// The schema of the plan that the subqueries are joined to.
+    input: &'a DFSchema,
     alias_gen: &'a Arc<AliasGenerator>,
     physical_uncorrelated: bool,
 }
@@ -273,14 +278,25 @@ impl TreeNodeRewriter for ExtractScalarSubQuery<'_> {
                 if !self.physical_uncorrelated
                     || !subquery.outer_ref_columns.is_empty() =>
             {
-                let subquery = subquery.clone();
+                let mut subquery = subquery.clone();
                 let scalar_expr = subquery
                     .subquery
                     .head_output_expr()?
                     .map_or(plan_err!("single expression required."), Ok)?;
                 let subqry_alias = self.alias_gen.next("__scalar_sq");
-                let col =
+                let mut col =
                     create_col_from_scalar_expr(&scalar_expr, subqry_alias.clone())?;
+                // A joined schema can't have both columns of `sum(a), (SELECT sum(a)
+                // ..)`, so the output is then called after the subquery.
+                if self.input.has_column_without_table(&col.name) {
+                    let plan = Arc::clone(&subquery.subquery);
+                    let output = Column::from(plan.schema().qualified_field(0));
+                    let plan = LogicalPlanBuilder::new_from_arc(plan)
+                        .project([Expr::Column(output).alias(&subqry_alias)])?
+                        .build()?;
+                    subquery = subquery.with_plan(Arc::new(plan));
+                    col.name.clone_from(&subqry_alias);
+                }
                 self.sub_query_info.push((subquery, subqry_alias));
                 Ok(Transformed::new(
                     Expr::Column(col),
@@ -349,39 +365,6 @@ fn build_join(
         .collected_count_expr_map
         .get(&decorrelated_subquery)
         .cloned();
-    // The outer plan may have a column of the output's name, as in
-    // `sum(a), (SELECT sum(a) ..)`. A joined schema can't have both, so the output
-    // is then called after the subquery.
-    let output_name = subquery_plan.schema().field(0).name();
-    let taken = |(qualifier, field): (Option<&TableReference>, &FieldRef)| {
-        qualifier.is_none() && field.name() == output_name
-    };
-    let is_renamed = outer_input.schema().iter().any(taken);
-    let decorrelated_subquery = if is_renamed {
-        let mut columns = decorrelated_subquery
-            .schema()
-            .columns()
-            .into_iter()
-            .map(Expr::Column)
-            .collect::<Vec<_>>();
-        let output = Column::from(subquery_plan.schema().qualified_field(0));
-        let at = decorrelated_subquery.schema().index_of_column(&output)?;
-        columns[at] = Expr::Column(output).alias(subquery_alias);
-        LogicalPlanBuilder::from(decorrelated_subquery)
-            .project(columns)?
-            .build()?
-    } else {
-        decorrelated_subquery
-    };
-    let joined_column = |name: &str| {
-        let name = if is_renamed && name == output_name {
-            subquery_alias
-        } else {
-            name
-        };
-        Column::new(Some(subquery_alias), name)
-    };
-
     let inner_schema = Arc::clone(decorrelated_subquery.schema());
     let aliased_subquery = LogicalPlanBuilder::from(decorrelated_subquery)
         .alias(subquery_alias.to_string())?
@@ -391,6 +374,7 @@ fn build_join(
     // group's value or NULL is the result. The empty-input value of the output
     // tells which of the two a row needs; without it the subquery stays
     // correlated.
+    let output_name = subquery_plan.schema().field(0).name();
     let output_default = collected_count_expr_map
         .as_ref()
         .and_then(|expr_map| expr_map.get(output_name));
@@ -455,9 +439,10 @@ fn build_join(
             .pull_up_having_expr
             .map(|f| {
                 f.transform(|expr| match expr {
-                    Expr::Column(col) => {
-                        Ok(Transformed::yes(Expr::Column(joined_column(&col.name))))
-                    }
+                    Expr::Column(col) => Ok(Transformed::yes(Expr::Column(Column::new(
+                        Some(subquery_alias),
+                        col.name,
+                    )))),
                     expr => Ok(Transformed::no(expr)),
                 })
                 .data()
@@ -480,25 +465,18 @@ fn build_join(
                 Column::new(Some(subquery_alias), UN_MATCHED_ROW_INDICATOR);
             // Qualify with the subquery alias to avoid ambiguity when the
             // outer table has a column with the same name as the aggregate.
-            let value_col = Column::new(Some(subquery_alias), &name);
+            let value_col = Column::new(Some(subquery_alias), name);
 
             let mut builder = when(Expr::Column(indicator_col).is_null(), result);
             if let Some((when_expr, then_expr)) = &having_arm {
                 builder = builder.when(when_expr.clone(), then_expr.clone());
             }
-            let compensation_expr =
-                builder.otherwise(Expr::Column(joined_column(&name)))?;
+            let compensation_expr = builder.otherwise(Expr::Column(value_col.clone()))?;
             compensation_exprs.insert(
                 value_col,
                 compensation_expr.rewrite(&mut expr_rewrite).data()?,
             );
         }
-    }
-
-    if is_renamed {
-        compensation_exprs
-            .entry(Column::new(Some(subquery_alias), output_name))
-            .or_insert_with(|| Expr::Column(joined_column(output_name)));
     }
 
     Ok(Some((new_plan, compensation_exprs)))

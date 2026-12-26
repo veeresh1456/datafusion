@@ -899,12 +899,17 @@ fn select_repeated_name_used() {
          JOIN (SELECT id AS v FROM person) r USING (v)",
         "SELECT 1 FROM (SELECT age AS v, id AS v FROM person) q \
          NATURAL JOIN (SELECT id AS v FROM person) r",
+        "SELECT age AS v, id AS v FROM person ORDER BY v + 0",
+        "SELECT max(age) AS v, min(age) AS v FROM person GROUP BY id HAVING v > 1",
+        "SELECT p.id, CAST(q.id AS BIGINT) FROM person p, person q ORDER BY id",
+        "SELECT id FROM (SELECT p.id, CAST(q.id AS BIGINT) FROM person p, person q) r",
+        "SELECT v FROM (SELECT age, id FROM person) q(v, v)",
         "SELECT age AS v, id AS v FROM person UNION ALL SELECT id, id FROM person ORDER BY v",
     ] {
         let err = logical_plan(sql).expect_err(sql).strip_backtrace();
-        assert_eq!(
-            err, "Schema error: Ambiguous reference to unqualified field v",
-            "{sql}"
+        assert!(
+            err.starts_with("Schema error: Ambiguous reference to unqualified field "),
+            "{sql}: {err}"
         );
     }
     // Two columns of one expression, a name given over the subquery's, and an input's
@@ -916,6 +921,9 @@ fn select_repeated_name_used() {
         "WITH q(a, b) AS (SELECT age AS v, id AS v FROM person) SELECT a, b FROM q",
         "SELECT * FROM (SELECT age AS v, id AS v FROM person) q",
         "SELECT age, CAST(age AS DOUBLE) FROM person ORDER BY age + 1",
+        "SELECT CAST(age AS DOUBLE), CAST(age AS TEXT) FROM person ORDER BY age + 1",
+        "SELECT age AS v FROM (SELECT age, id AS v, id AS v FROM person) q ORDER BY v",
+        "SELECT p.id, q.id FROM person p, person q EXCEPT SELECT id, age FROM person",
     ] {
         logical_plan(sql).expect(sql);
     }

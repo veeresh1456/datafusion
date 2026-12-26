@@ -581,9 +581,12 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
         } else {
             let columns = plan.schema().columns();
             LogicalPlanBuilder::from(plan)
-                .project(columns.into_iter().zip(idents).map(|(col, ident)| {
-                    Expr::Column(col).alias(self.ident_normalizer.normalize(ident))
-                }))?
+                .project_select_list(
+                    columns.into_iter().zip(idents).map(|(col, ident)| {
+                        Expr::Column(col).alias(self.ident_normalizer.normalize(ident))
+                    }),
+                    None,
+                )?
                 .build()
         }
     }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::expr::{QUALIFY_HELP, reject_window_functions};
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
-use crate::query::to_order_by_exprs_with_select;
+use crate::query::{position_literal, to_order_by_exprs_with_select};
 use crate::utils::{
     CheckColumnsMustReferenceAggregatePurpose, CheckColumnsSatisfyExprsPurpose,
     DedupedProjection, alias_same_names, check_columns_satisfy_exprs, extract_aliases,
@@ -18,7 +18,7 @@ use crate::utils::{
     substitute_top_level_aliases_in_sorts,
 };
 
-use arrow::datatypes::{DataType, FieldRef};
+use arrow::datatypes::DataType;
 use datafusion_common::error::DataFusionErrorBuilder;
 use datafusion_common::metadata::{without_written_name, written_name};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -41,7 +41,7 @@ use datafusion_expr::utils::{
 };
 use datafusion_expr::{
     Aggregate, Expr, Filter, GroupingSet, LogicalPlan, LogicalPlanBuilder,
-    LogicalPlanBuilderOptions, Partitioning, Projection, SortExpr,
+    LogicalPlanBuilderOptions, Partitioning, SortExpr,
 };
 
 use indexmap::IndexMap;
@@ -52,32 +52,55 @@ use sqlparser::ast::{
 };
 use sqlparser::ast::{NamedWindowDefinition, Select, SelectItem, TableWithJoins};
 
-/// The schema of a `SELECT` list, in which an output has only its own name, not the one
-/// the query wrote where that is another's too.
-fn without_written_names(projected: &LogicalPlan) -> Result<DFSchema> {
+/// The outputs of a `SELECT` list that the query called `name`, with their positions.
+fn outputs_named<'a>(
+    projected: &'a LogicalPlan,
+    name: &'a str,
+) -> impl Iterator<Item = (usize, &'a Expr)> {
+    let exprs = match projected {
+        LogicalPlan::Projection(projection) => projection.expr.as_slice(),
+        _ => &[],
+    };
+    let named = move |at: usize| written_name(projected.schema().field(at)) == name;
+    exprs.iter().enumerate().filter(move |(at, _)| named(*at))
+}
+
+/// The schema by which an expression in `ORDER BY`, `HAVING` and the like finds the
+/// outputs of a `SELECT` list over `input`. A name that two of them have is ambiguous,
+/// but not if they are the same expression, or if it finds a column of `input`.
+fn output_schema(projected: &LogicalPlan, input: &DFSchema) -> Result<DFSchema> {
     let schema = projected.schema();
-    let fields = schema.fields().iter();
-    let LogicalPlan::Projection(Projection { expr, .. }) = projected else {
+    let LogicalPlan::Projection(projection) = projected else {
         return Ok(schema.as_ref().clone());
     };
-    let renamed = |field: &FieldRef, expr: &Expr| {
-        matches!(expr, Expr::Alias(_)) && written_name(field) != field.name()
-    };
-    if !fields.zip(expr).any(|(field, expr)| renamed(field, expr)) {
-        return Ok(schema.as_ref().clone());
-    }
     let fields = schema
         .iter()
-        .zip(expr)
+        .zip(&projection.expr)
         .map(|((qualifier, field), expr)| {
-            let field = match renamed(field, expr) {
+            let name = written_name(field);
+            let is_first = || {
+                outputs_named(projected, name)
+                    .next()
+                    .is_some_and(|(_, first)| {
+                        first.clone().unalias() == expr.clone().unalias()
+                    })
+            };
+            let is_input = || {
+                input.has_column_with_unqualified_name(name)
+                    && !schema.has_column_without_table(name)
+            };
+            let is_found = name != field.name()
+                && matches!(expr, Expr::Alias(_))
+                && (is_first() || is_input());
+            let field = match is_found {
                 true => Arc::new(without_written_name(field)),
                 false => Arc::clone(field),
             };
             (qualifier.cloned(), field)
         })
         .collect();
-    DFSchema::new_with_metadata(fields, schema.metadata().clone())
+    DFSchema::new_with_metadata(fields, schema.metadata().clone())?
+        .with_functional_dependencies(schema.functional_dependencies().clone())
 }
 
 /// Result of the `aggregate` function, containing the aggregate plan and
@@ -170,11 +193,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let mut order_by =
             to_order_by_exprs_with_select(query_order_by, Some(&select_exprs))?;
         for order_by_expr in &mut order_by {
-            self.name_output(&mut order_by_expr.expr, &projected_plan)?;
+            if let Some(position) = self.output_position(
+                &order_by_expr.expr,
+                &projected_plan,
+                base_plan.schema(),
+            )? {
+                order_by_expr.expr = position_literal(position);
+            }
         }
-        // A name inside an expression is an input column's, whatever the SELECT list
-        // has twice.
-        let output_schema = without_written_names(&projected_plan)?;
+        let output_schema = output_schema(&projected_plan, base_plan.schema())?;
 
         // Place the fields of the base plan at the front so that when there are references
         // with the same name, the fields of the base plan will be searched first.
@@ -215,8 +242,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         on_expr_schema.merge(base_plan.schema());
         let on_exprs_pre_aggr: Vec<Expr> = on_exprs_sql
             .into_iter()
-            .map(|mut e| {
-                self.name_output(&mut e, &projected_plan)?;
+            .map(|e| {
+                if let Some(position) =
+                    self.output_position(&e, &projected_plan, base_plan.schema())?
+                {
+                    return Ok(select_exprs[position - 1].clone().unalias());
+                }
                 let expr =
                     self.sql_expr_to_logical_expr(e, &on_expr_schema, planner_context)?;
                 // PostgreSQL only substitutes an output alias when the whole
@@ -303,18 +334,24 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             exprs
                 .into_iter()
                 .map(|mut e| {
-                    if let SQLExpr::Identifier(ident) = &e {
-                        let name = self.ident_normalizer.normalize(ident.clone());
-                        if !base_plan.schema().has_column_with_unqualified_name(&name) {
-                            self.name_output(&mut e, &projected_plan)?;
-                        }
-                    }
                     // Aliases from the projection can conflict with same-named expressions in the input
                     let mut alias_map = alias_map.clone();
                     for f in base_plan.schema().fields() {
                         alias_map.remove(f.name());
                     }
                     let window_span = self.window_function_span(&e, &alias_map);
+                    if let SQLExpr::Identifier(ident) = &e {
+                        let name = self.ident_normalizer.normalize(ident.clone());
+                        if !base_plan.schema().has_column_with_unqualified_name(&name)
+                            && let Some(position) = self.output_position(
+                                &e,
+                                &projected_plan,
+                                base_plan.schema(),
+                            )?
+                        {
+                            e = position_literal(position);
+                        }
+                    }
 
                     let group_by_expr = self.sql_expr_to_logical_expr(
                         e,
@@ -1315,35 +1352,32 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
     }
 
-    /// Finds the output of a `SELECT` list that a bare name in `ORDER BY` or
-    /// `DISTINCT ON` stands for, and writes the output's own name in its place where
-    /// [`written_name`] is another. Errors if the name is that of two outputs with
-    /// different expressions, as PostgreSQL does.
-    fn name_output(&self, expr: &mut SQLExpr, projected: &LogicalPlan) -> Result<()> {
+    /// The position of the output of a `SELECT` list over `input` that `expr`, a bare
+    /// name in `ORDER BY`, `DISTINCT ON` or `GROUP BY`, stands for. `None` if it is no
+    /// output's, or is found by name. Errors if it is that of two outputs with different
+    /// expressions, as PostgreSQL does.
+    fn output_position(
+        &self,
+        expr: &SQLExpr,
+        projected: &LogicalPlan,
+        input: &DFSchema,
+    ) -> Result<Option<usize>> {
         let SQLExpr::Identifier(ident) = expr else {
-            return Ok(());
+            return Ok(None);
         };
         let name = self.ident_normalizer.normalize(ident.clone());
-        let LogicalPlan::Projection(Projection { expr, schema, .. }) = projected else {
-            return Ok(());
-        };
-        let mut outputs = schema
-            .fields()
-            .iter()
-            .zip(expr)
-            .filter(|(field, _)| written_name(field) == name);
-        let Some((field, first)) = outputs.next() else {
-            return Ok(());
+        let mut outputs = outputs_named(projected, &name);
+        let Some((at, first)) = outputs.next() else {
+            return Ok(None);
         };
         if outputs.any(|(_, expr)| expr.clone().unalias() != first.clone().unalias()) {
             return schema_err!(SchemaError::AmbiguousReference {
-                field: Box::new(Column::new_unqualified(name)),
+                field: Box::new(Column::new_unqualified(&name)),
             });
         }
-        if *field.name() != name {
-            *ident = Ident::with_quote('"', field.name());
-        }
-        Ok(())
+        let by_name = *projected.schema().field(at).name() == name
+            && input.check_written_once(None, &name).is_ok();
+        Ok((!by_name).then_some(at + 1))
     }
 
     /// Wrap a plan in a projection

@@ -490,6 +490,13 @@ impl DFSchema {
             .collect()
     }
 
+    /// Whether a column that is of no table, such as an alias, has the name. An
+    /// unqualified name finds it before the tables' columns.
+    pub fn has_column_without_table(&self, name: &str) -> bool {
+        self.iter()
+            .any(|(qualifier, field)| qualifier.is_none() && field.name() == name)
+    }
+
     /// Errors if a query's `name` stands for two outputs of a subquery, of which this
     /// schema has the later one under a name of its own, see
     /// [`written_name`](crate::metadata::written_name). Without this check the name

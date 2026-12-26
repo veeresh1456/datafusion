@@ -393,6 +393,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     }
 }
 
+/// `position` as it is written in `ORDER BY 1`.
+pub(crate) fn position_literal(position: usize) -> SQLExpr {
+    SQLExpr::value(Value::Number(position.to_string(), false))
+}
+
 /// Returns the order by expressions from the query.
 fn to_order_by_exprs(
     order_by: Option<OrderBy>,
@@ -407,7 +412,7 @@ fn to_order_by_exprs(
     match kind {
         OrderByKind::All(options) => Ok((1..=order_by_all_column_count)
             .map(|position| OrderByExpr {
-                expr: SQLExpr::value(Value::Number(position.to_string(), false)),
+                expr: position_literal(position),
                 options: options.clone(),
                 with_fill: None,
             })

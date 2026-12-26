@@ -1698,15 +1698,9 @@ impl LogicalPlanBuilder {
 
         let join_keys = left_plan
             .schema()
-            .fields()
             .iter()
-            .zip(right_plan.schema().fields().iter())
-            .map(|(left_field, right_field)| {
-                (
-                    (Column::from_name(left_field.name())),
-                    (Column::from_name(right_field.name())),
-                )
-            })
+            .zip(right_plan.schema().iter())
+            .map(|(left, right)| (Column::from(left), Column::from(right)))
             .unzip();
         let mut left_builder = LogicalPlanBuilder::from(left_plan);
         if !is_all {
@@ -2330,18 +2324,15 @@ fn projection_exprs(
 /// the query wrote in its metadata. Columns of one name from two tables are apart by
 /// their tables, and stay as they are.
 fn name_repeated_exprs(exprs: Vec<Expr>) -> Vec<Expr> {
-    let schema_names = exprs
-        .iter()
-        .map(|expr| expr.schema_name().to_string())
-        .collect::<Vec<_>>();
-    let mut same_name = HashMap::<&str, usize>::with_capacity(exprs.len());
-    for name in &schema_names {
-        *same_name.entry(name).or_default() += 1;
+    let mut same_name = HashMap::<String, usize>::with_capacity(exprs.len());
+    for expr in &exprs {
+        *same_name.entry(written_as(expr)).or_default() += 1;
     }
     // The tables that have a column of a name, `None` for an expression.
     let mut taken = HashMap::<String, Vec<Option<TableReference>>>::new();
     let mut keeps_name = Vec::with_capacity(exprs.len());
-    for (expr, schema_name) in exprs.iter().zip(&schema_names) {
+    for expr in &exprs {
+        let written = written_as(expr);
         let (relation, name) = expr.qualified_name();
         let keeps = match taken.get(&name) {
             Some(tables) => {
@@ -2350,7 +2341,7 @@ fn name_repeated_exprs(exprs: Vec<Expr>) -> Vec<Expr> {
                     && !tables.contains(&relation)
             }
             // A cast's own name is its operand's with the table, `t.v`.
-            None => same_name[schema_name.as_str()] == 1 || name == written_as(expr),
+            None => same_name[&written] == 1 || name == written,
         };
         if keeps {
             taken.entry(name).or_default().push(relation);
