@@ -20,7 +20,7 @@ use crate::utils::{
 use arrow::datatypes::DataType;
 use datafusion_common::error::DataFusionErrorBuilder;
 use datafusion_common::metadata::{without_written_name, written_name};
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, Result, SchemaError,
     not_impl_err, plan_err, schema_err,
@@ -31,7 +31,7 @@ use datafusion_expr::builder::get_struct_unnested_columns;
 use datafusion_expr::expr::Unnest as UnnestExpr;
 use datafusion_expr::expr::{PlannedReplaceSelectItem, WildcardOptions};
 use datafusion_expr::expr_rewriter::{
-    normalize_col, normalize_col_with_schemas_and_ambiguity_check, normalize_sorts,
+    normalize_col, normalize_col_with_schemas_and_ambiguity_check,
 };
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
@@ -100,6 +100,30 @@ fn output_schema(projected: &LogicalPlan, input: &DFSchema) -> Result<DFSchema> 
         .collect();
     DFSchema::new_with_metadata(fields, schema.metadata().clone())?
         .with_functional_dependencies(schema.functional_dependencies().clone())
+}
+
+/// Finds the table of each column that has none in `expr`, an expression in `HAVING`,
+/// `ORDER BY` and the like: in `input` first, then among the outputs. A key of
+/// `JOIN .. USING` has none, as both sides have it. A name that is two columns' of
+/// `input` is left to the outputs.
+fn normalize_input_first(
+    expr: Expr,
+    input: &LogicalPlan,
+    projected: &LogicalPlan,
+) -> Result<Expr> {
+    let is_input = |c: &Column| {
+        c.relation.is_none() && input.schema().has_column_with_unqualified_name(&c.name)
+    };
+    let expr = expr.transform(|e| match e {
+        Expr::Column(c) if is_input(&c) => {
+            Ok(match normalize_col(Expr::Column(c.clone()), input) {
+                Ok(found) => Transformed::yes(found),
+                Err(_) => Transformed::no(Expr::Column(c)),
+            })
+        }
+        e => Ok(Transformed::no(e)),
+    })?;
+    normalize_col(expr.data, projected)
 }
 
 /// Result of the `aggregate` function, containing the aggregate plan and
@@ -215,7 +239,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             true,
             Some(&combined_schema),
         )?;
-        let order_by_rex = normalize_sorts(order_by_rex, &projected_plan)?;
+        let order_by_rex = order_by_rex
+            .into_iter()
+            .map(|sort| {
+                let expr = match sort.expr.clone() {
+                    expr @ Expr::Column(_) => normalize_col(expr, &projected_plan)?,
+                    expr => normalize_input_first(expr, &base_plan, &projected_plan)?,
+                };
+                Ok(sort.with_expr(expr))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         // This alias map is resolved and looked up in both having exprs and group by exprs
         // A name that a column of the input has is that column's there.
@@ -250,7 +283,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }
                 let expr =
                     self.sql_expr_to_logical_expr(e, &combined_schema, planner_context)?;
-                let expr = normalize_col(expr, &projected_plan)?;
+                let expr = normalize_input_first(expr, &base_plan, &projected_plan)?;
                 let (expr, _) = expr.infer_placeholder_types(&combined_schema)?;
                 Ok(expr)
             })
@@ -293,7 +326,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 // [`references_volatile_alias`] for why.
                 having_post_projection = match conjunction(deferred_conjuncts) {
                     Some(expr) => {
-                        let expr = normalize_col(expr, &projected_plan)?;
+                        let expr =
+                            normalize_input_first(expr, &base_plan, &projected_plan)?;
                         let (expr, _) = expr.infer_placeholder_types(&combined_schema)?;
                         Some(expr)
                     }
@@ -315,7 +349,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 match conjunction(normal_conjuncts) {
                     Some(expr) => {
                         let expr = resolve_aliases_to_exprs(expr, &alias_map)?;
-                        let expr = normalize_col(expr, &projected_plan)?;
+                        let expr =
+                            normalize_input_first(expr, &base_plan, &projected_plan)?;
                         let (expr, _) = expr.infer_placeholder_types(&combined_schema)?;
                         Ok(Some(expr))
                     }
@@ -406,7 +441,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 // [`references_volatile_alias`] for why.
                 qualify_post_projection = match conjunction(deferred_conjuncts) {
                     Some(expr) => {
-                        let expr = normalize_col(expr, &projected_plan)?;
+                        let expr =
+                            normalize_input_first(expr, &base_plan, &projected_plan)?;
                         let (expr, _) = expr.infer_placeholder_types(&combined_schema)?;
                         Some(expr)
                     }
@@ -428,7 +464,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 match conjunction(normal_conjuncts) {
                     Some(expr) => {
                         let expr = resolve_aliases_to_exprs(expr, &alias_map)?;
-                        let expr = normalize_col(expr, &projected_plan)?;
+                        let expr =
+                            normalize_input_first(expr, &base_plan, &projected_plan)?;
                         let (expr, _) = expr.infer_placeholder_types(&combined_schema)?;
                         Ok(Some(expr))
                     }
