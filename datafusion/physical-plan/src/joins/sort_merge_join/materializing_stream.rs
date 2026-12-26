@@ -17,8 +17,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::joins::sort_merge_join::filter::{
-    FilterMetadata, filter_record_batch_by_join_type, get_corrected_filter_mask,
-    get_filter_columns, needs_deferred_filtering,
+    FilterMetadata, SplitRow, correct_split_rows, filter_record_batch_by_join_type,
+    get_corrected_filter_mask, get_filter_columns, needs_deferred_filtering,
 };
 use crate::joins::sort_merge_join::metrics::SortMergeJoinMetrics;
 use crate::joins::utils::{JoinFilter, JoinKeyComparator};
@@ -454,6 +454,9 @@ pub(super) struct MaterializingSortMergeJoinStream {
     /// A unique id per streamed batch, tagging deferred-filter metadata so
     /// `get_corrected_filter_mask` can group output rows by input batch.
     pub streamed_batch_counter: usize,
+    /// The streamed row whose pairs are filtered in pieces, if one of them has
+    /// passed in the pieces so far.
+    pub passed_row: Option<SplitRow>,
 }
 
 /// Staging area for joined data before output
@@ -687,6 +690,7 @@ impl MaterializingSortMergeJoinStream {
             streamed_buffered_cmp: None,
             buffered_equality_cmp: None,
             streamed_batch_counter: 0,
+            passed_row: None,
         };
 
         let schema = Arc::clone(&this.schema);
@@ -763,6 +767,19 @@ impl MaterializingSortMergeJoinStream {
                 Ordering::Equal => {
                     while !self.pair_streamed_row_with_group() {
                         self.freeze_and_emit(emitter).await?;
+                        // The group can be of any size, so its pairs with this row
+                        // are filtered piece by piece. Those that complete the row
+                        // are left to the gate above.
+                        if self.deferred_filtering
+                            && !self.buffered_data.scanning_finished()
+                        {
+                            let row = self.streamed_batch.idx as u64;
+                            self.filter_staged_pairs(Some((
+                                self.streamed_batch_counter,
+                                row,
+                            )))?;
+                            self.emit_completed_output(emitter).await;
+                        }
                     }
                     if !self.try_advance_streamed_row() {
                         self.load_next_streamed_batch().await?;
@@ -874,11 +891,11 @@ impl MaterializingSortMergeJoinStream {
     ///
     /// Typically bounded to ~2*batch_size: one batch_size worth from
     /// freeze_dequeuing_buffered() (when an input batch is fully consumed),
-    /// plus up to batch_size pairs accumulating toward the next freeze. A
-    /// single streamed row matching a very large key group can exceed that
-    /// (its pairs freeze into the pipeline before the gate runs again — same
-    /// as the pre-generator design). This does not reintroduce the unbounded
-    /// buffering fixed by PR #20482; `on_children_exhausted` flushes the
+    /// plus up to batch_size pairs accumulating toward the next freeze. The
+    /// pairs of one streamed row with a very large key group leave the
+    /// pipeline in pieces (see [`Self::filter_staged_pairs`]). A Full join's
+    /// buffered rows that no pair kept can exceed that: a key group's are
+    /// staged together once it is passed. `on_children_exhausted` flushes the
     /// remainder.
     fn deferred_rows_accumulated(&self) -> usize {
         self.num_unfrozen_pairs()
@@ -994,7 +1011,7 @@ impl MaterializingSortMergeJoinStream {
             // directly: `output` may still hold rows from earlier flushes,
             // and those precede these on the streamed side.
             if !self.joined_record_batches.joined_batches.is_empty() {
-                let record_batch = self.filter_joined_batch()?;
+                let record_batch = self.filter_joined_batch(None)?;
                 self.output
                     .push_batch(record_batch)
                     .expect("Failed to push output batch");
@@ -1062,13 +1079,20 @@ impl MaterializingSortMergeJoinStream {
     /// by [`Self::emit_completed_output`].
     fn stage_filtered_output(&mut self) -> Result<()> {
         self.freeze_all()?;
+        self.filter_staged_pairs(None)
+    }
 
+    /// Filters all frozen pairs and stages the result in [`Self::output`].
+    ///
+    /// `open` is the streamed row that has more pairs to come, if any: whether
+    /// it needs a null-joined row is decided with the last of them.
+    fn filter_staged_pairs(&mut self, open: Option<SplitRow>) -> Result<()> {
         self.joined_record_batches
             .filter_metadata
             .debug_assert_metadata_aligned();
 
         if !self.joined_record_batches.joined_batches.is_empty() {
-            let out_filtered_batch = self.filter_joined_batch()?;
+            let out_filtered_batch = self.filter_joined_batch(open)?;
             self.output
                 .push_batch(out_filtered_batch)
                 .expect("Failed to push output batch");
@@ -2046,7 +2070,7 @@ impl MaterializingSortMergeJoinStream {
         Ok(right_columns)
     }
 
-    fn filter_joined_batch(&mut self) -> Result<RecordBatch> {
+    fn filter_joined_batch(&mut self, open: Option<SplitRow>) -> Result<RecordBatch> {
         // Metadata should be aligned before processing
         self.joined_record_batches
             .filter_metadata
@@ -2112,13 +2136,17 @@ impl MaterializingSortMergeJoinStream {
             record_batch.num_rows(),
         );
 
-        let corrected_mask = if let Some(ref filtered_join_mask) = maybe_corrected_mask {
-            filtered_join_mask
-        } else {
-            &out_mask
-        };
+        let corrected_mask = maybe_corrected_mask.unwrap_or(out_mask);
+        let (corrected_mask, passed_row) = correct_split_rows(
+            corrected_mask,
+            &out_indices,
+            batch_ids,
+            self.passed_row,
+            open,
+        );
+        self.passed_row = passed_row;
 
-        self.filter_record_batch_by_join_type(&record_batch, corrected_mask)
+        self.filter_record_batch_by_join_type(&record_batch, &corrected_mask)
     }
 
     fn filter_record_batch_by_join_type(

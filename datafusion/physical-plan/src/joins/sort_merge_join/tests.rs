@@ -8123,3 +8123,108 @@ async fn left_join_with_partial_filter_preserves_streamed_order() -> Result<()> 
     );
     Ok(())
 }
+
+/// A key group with more rows than a batch is filtered in pieces, so a streamed
+/// row's pairs are split between them. The row must keep every pair that passes,
+/// and get its one null-joined row only if none does, wherever the pieces end.
+#[tokio::test]
+async fn outer_join_filters_a_split_key_group_as_a_whole() -> Result<()> {
+    type Ids = (Option<i32>, Option<i32>);
+
+    // Of the pairs with `c1 < c2` in the group of key 1, a row has all, only the
+    // first and a middle one, only a middle one, or none; with key 2 only the
+    // last, or none. Keys 0, 3 and 4 have rows on one side.
+    let left = [
+        vec![0, 1, 2, 3, 4, 5, 6, 7],
+        vec![0, 1, 1, 1, 1, 2, 2, 3],
+        vec![0, -1, 4, 6, 7, 2, 3, 0],
+    ];
+    let right = [
+        vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        vec![1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 4],
+        vec![5, 0, 0, 7, 0, 0, 0, 0, 0, 3, 9],
+    ];
+
+    let matches =
+        |l: usize, r: usize| left[1][l] == right[1][r] && left[2][l] < right[2][r];
+    let (rows_left, rows_right) = (left[0].len(), right[0].len());
+    let pairs = (0..rows_left)
+        .cartesian_product(0..rows_right)
+        .filter(|(l, r)| matches(*l, *r))
+        .map(|(l, r)| (Some(left[0][l]), Some(right[0][r])))
+        .collect::<Vec<Ids>>();
+    let lonely_left = (0..rows_left)
+        .filter(|l| !(0..rows_right).any(|r| matches(*l, r)))
+        .map(|l| (Some(left[0][l]), None))
+        .collect::<Vec<Ids>>();
+    let lonely_right = (0..rows_right)
+        .filter(|r| !(0..rows_left).any(|l| matches(l, *r)))
+        .map(|r| (None, Some(right[0][r])))
+        .collect::<Vec<Ids>>();
+
+    let table = |names: [&str; 3], columns: &[Vec<i32>; 3], rows_per_batch: usize| {
+        let batch = build_table_i32(
+            (names[0], &columns[0]),
+            (names[1], &columns[1]),
+            (names[2], &columns[2]),
+        );
+        let batches = (0..batch.num_rows())
+            .step_by(rows_per_batch)
+            .map(|at| batch.slice(at, rows_per_batch.min(batch.num_rows() - at)))
+            .collect();
+        build_table_from_batches(batches)
+    };
+
+    for ((join_type, rows_per_batch), batch_size) in [Left, Right, Full]
+        .into_iter()
+        .cartesian_product([1, 2, 3, 20])
+        .cartesian_product(1..=8)
+    {
+        let left = table(["a1", "b1", "c1"], &left, rows_per_batch);
+        let right = table(["a2", "b2", "c2"], &right, rows_per_batch);
+        let on: JoinOn = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b2", &right.schema())?) as _,
+        )];
+        let filter = build_c1_lt_c2_filter(&left.schema(), &right.schema());
+        let join = join_with_filter(
+            left,
+            right,
+            on,
+            filter,
+            join_type,
+            vec![SortOptions::default()],
+            NullEquality::NullEqualsNothing,
+        )?;
+        let config = SessionConfig::default().with_batch_size(batch_size);
+        let task_ctx = Arc::new(TaskContext::default().with_session_config(config));
+        let batches = common::collect(join.execute(0, task_ctx)?).await?;
+
+        let ids = |batch: &RecordBatch, column: usize| {
+            let ids = batch.column(column).as_any();
+            ids.downcast_ref::<Int32Array>()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>()
+        };
+        let mut rows = batches
+            .iter()
+            .flat_map(|batch| ids(batch, 0).into_iter().zip(ids(batch, 3)))
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+
+        let mut expected = pairs.clone();
+        if join_type != Right {
+            expected.extend(&lonely_left);
+        }
+        if join_type != Left {
+            expected.extend(&lonely_right);
+        }
+        expected.sort_unstable();
+        assert_eq!(
+            rows, expected,
+            "{join_type} rows_per_batch={rows_per_batch} batch_size={batch_size}"
+        );
+    }
+    Ok(())
+}

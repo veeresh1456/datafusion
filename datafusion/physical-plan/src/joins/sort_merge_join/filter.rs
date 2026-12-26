@@ -285,6 +285,46 @@ pub fn get_corrected_filter_mask(
     }
 }
 
+/// An input row whose pairs are filtered in several pieces: its batch's id and its index there.
+pub type SplitRow = (usize, u64);
+
+/// Corrects `mask`, what [`get_corrected_filter_mask`] made of one piece of the pairs, for the rows
+/// whose pairs are in more pieces than this one.
+///
+/// If no pair of a row in the piece passes, the last of them is `false`: it becomes the row's
+/// null-joined row. It is discarded instead (null) if
+/// - the row passed in an earlier piece (`passed`), or
+/// - the row has more pairs to come (`open`), so that isn't known yet.
+///
+/// Returns the mask, and `open` if that row has passed so far, which is `passed` for the next piece.
+pub fn correct_split_rows(
+    mask: BooleanArray,
+    row_indices: &UInt64Array,
+    batch_ids: &[usize],
+    passed: Option<SplitRow>,
+    open: Option<SplitRow>,
+) -> (BooleanArray, Option<SplitRow>) {
+    if passed.is_none() && open.is_none() {
+        return (mask, None);
+    }
+    let mut open_passed = open.is_some() && open == passed;
+    let corrected = mask
+        .iter()
+        .enumerate()
+        .map(|(i, keep)| {
+            let row = row_indices
+                .is_valid(i)
+                .then(|| (batch_ids[i], row_indices.value(i)));
+            if row.is_none() || (row != passed && row != open) {
+                return keep;
+            }
+            open_passed |= row == open && keep == Some(true);
+            keep.filter(|keep| *keep)
+        })
+        .collect();
+    (corrected, open.filter(|_| open_passed))
+}
+
 /// Applies corrected filter mask to record batch based on join type
 ///
 /// The corrected mask has three possible values per row:
