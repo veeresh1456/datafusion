@@ -13,7 +13,6 @@ use super::metrics::{
     MetricsSet, SplitMetrics,
 };
 use super::{DisplayAs, ExecutionPlanProperties, PlanProperties};
-use crate::coop::poll_consume_budget;
 use crate::stream::{BatchSplitStream, EmptyRecordBatchStream, ObservedStream};
 use crate::{
     ChildrenPropertiesMode, DisplayFormatType, Distribution, ExecutionPlan,
@@ -617,9 +616,6 @@ impl UnnestStream {
         loop {
             // Unnest the next chunk of the input batch already in hand.
             if let Some(pending) = self.pending_input.as_mut() {
-                // One input batch can hold lists of any length.
-                ready!(poll_consume_budget(cx));
-
                 // `PendingInput` is only built from a non-empty batch and `next_chunk_rows`
                 // always consumes at least one row, so it is dropped the moment it drains.
                 debug_assert!(pending.remaining_rows() > 0);

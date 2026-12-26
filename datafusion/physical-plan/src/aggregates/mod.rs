@@ -158,17 +158,14 @@ use crate::filter_pushdown::{
 };
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use crate::statistics::{ChildStats, StatisticsArgs};
-use crate::stream::RecordBatchStreamAdapter;
 use crate::{ChildrenPropertiesMode, ReplaceChildrenOptions, validate_child_count};
 use crate::{
     DisplayFormatType, Distribution, ExecutionPlan, InputDistributionRequirements,
     Partitioning, SendableRecordBatchStream, Statistics,
 };
 use datafusion_common::config::ConfigOptions;
-use futures::StreamExt;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use tokio::task::coop::consume_budget;
 
 use arrow::array::{ArrayRef, UInt8Array, UInt16Array, UInt32Array, UInt64Array};
 use arrow::compute::SortOptions;
@@ -2302,16 +2299,8 @@ impl ExecutionPlan for AggregateExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let stream: SendableRecordBatchStream =
-            self.execute_typed(partition, &context)?.into();
-        // The groups are emitted from memory, and the consumer may ask for all of
-        // them in one go.
-        let schema = stream.schema();
-        let stream = stream.then(|batch| async move {
-            consume_budget().await;
-            batch
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        self.execute_typed(partition, &context)
+            .map(|stream| stream.into())
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
