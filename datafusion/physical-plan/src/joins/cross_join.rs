@@ -31,6 +31,7 @@ use arrow::compute::concat_batches;
 use arrow::datatypes::{Fields, Schema, SchemaRef};
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
     DataFusionError, JoinType, Result, ScalarValue, assert_eq_or_internal_err,
 };
@@ -207,13 +208,16 @@ async fn load_left_input(
     reservation: MemoryReservation,
 ) -> Result<JoinLeftData> {
     let left_schema = stream.schema();
+    // The batches can share buffers, for example zero-copy slices of one larger
+    // batch, and each buffer is reserved only once.
+    let counter = RecordBatchMemoryCounter::new();
 
     // Load all batches and count the rows
-    let (batches, metrics, reservation) = stream
+    let (batches, metrics, reservation, _) = stream
         .try_fold(
-            (Vec::new(), metrics, reservation),
-            |(mut batches, metrics, reservation), batch| async {
-                let batch_size = batch.get_array_memory_size();
+            (Vec::new(), metrics, reservation, counter),
+            |(mut batches, metrics, reservation, mut counter), batch| async {
+                let batch_size = counter.count_batch_with_array_overhead(&batch);
                 // Reserve memory for incoming batch
                 reservation.try_grow(batch_size)?;
                 // Update metrics
@@ -222,7 +226,7 @@ async fn load_left_input(
                 metrics.build_input_rows.add(batch.num_rows());
                 // Push batch to output
                 batches.push(batch);
-                Ok((batches, metrics, reservation))
+                Ok((batches, metrics, reservation, counter))
             },
         )
         .await?;
@@ -1061,6 +1065,27 @@ mod tests {
             "Resources exhausted: Additional allocation failed for CrossJoinExec with top memory consumers (across reservations) as:\n  CrossJoinExec"
         );
 
+        Ok(())
+    }
+
+    /// The left side as 16 slices of one batch, in a pool that holds the batch
+    /// but not 16 times: its buffers are reserved once.
+    #[tokio::test]
+    async fn left_slices_of_one_batch_are_reserved_once() -> Result<()> {
+        let values: Vec<i32> = (0..1024).collect();
+        let (a, b, c) = (("a1", &values), ("b1", &values), ("c1", &values));
+        let left = build_table_scan_i32_chunked(a, b, c, 64);
+        let one = vec![1];
+        let right = build_table_scan_i32(("a2", &one), ("b2", &one), ("c2", &one));
+        let limit = 3 * build_table_i32(a, b, c).get_array_memory_size();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(limit, 1.0)
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let (_, batches, _) = join_collect(left, right, task_ctx).await?;
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 1024);
         Ok(())
     }
 

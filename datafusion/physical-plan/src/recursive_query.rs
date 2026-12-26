@@ -26,6 +26,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
     Result, exec_datafusion_err, internal_datafusion_err, not_impl_err,
 };
@@ -283,6 +284,10 @@ struct RecursiveQueryStream {
     buffer: Vec<RecordBatch>,
     /// Tracks the memory used by the buffer
     reservation: MemoryReservation,
+    /// Counts the memory of `buffer` for `reservation`. Batches can share buffers,
+    /// for example zero-copy slices of one larger batch, and each buffer is
+    /// reserved only once.
+    memory_counter: RecordBatchMemoryCounter,
     /// If the distinct flag is set, then we use this hash table to remove duplicates from result and work tables
     distinct_deduplicator: Option<DistinctDeduplicator>,
     /// Metrics.
@@ -314,6 +319,7 @@ impl RecursiveQueryStream {
             schema,
             buffer: vec![],
             reservation,
+            memory_counter: RecordBatchMemoryCounter::new(),
             distinct_deduplicator,
             baseline_metrics,
         })
@@ -332,7 +338,8 @@ impl RecursiveQueryStream {
             batch = deduplicator.deduplicate(&batch)?;
         }
 
-        if let Err(e) = self.reservation.try_grow(batch.get_array_memory_size()) {
+        let size = self.memory_counter.count_batch_with_array_overhead(&batch);
+        if let Err(e) = self.reservation.try_grow(size) {
             return Poll::Ready(Some(Err(e)));
         }
         self.buffer.push(batch.clone());
@@ -361,6 +368,7 @@ impl RecursiveQueryStream {
             std::mem::take(&mut self.buffer),
             self.reservation.take(),
         );
+        self.memory_counter = RecordBatchMemoryCounter::new();
         self.work_table.update(reserved_batches);
 
         // We always execute (and re-execute iteratively) the first partition.
@@ -507,10 +515,13 @@ fn new_groups_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collect;
     use crate::empty::EmptyExec;
     use crate::projection::ProjectionExec;
+    use crate::test::{TestMemoryExec, make_partition};
 
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 
     fn empty_exec(fields: Vec<Field>) -> Arc<dyn ExecutionPlan> {
         Arc::new(EmptyExec::new(Arc::new(Schema::new(fields))))
@@ -538,6 +549,32 @@ mod tests {
         assert!(Arc::ptr_eq(projection.input(), &recursive_term));
         assert!(!projection.schema().field(0).is_nullable());
         assert_eq!(projection.expr()[0].alias, "value");
+        Ok(())
+    }
+
+    /// A round's rows as 16 slices of one batch, in a pool that holds the batch
+    /// but not 16 times: its buffers are reserved once.
+    #[tokio::test]
+    async fn slices_of_one_batch_are_reserved_once() -> Result<()> {
+        let whole = make_partition(4096);
+        let slices = (0..16).map(|i| whole.slice(i * 256, 256)).collect();
+        let static_term = TestMemoryExec::try_new_exec(&[slices], whole.schema(), None)?;
+        let recursive_term = Arc::new(EmptyExec::new(whole.schema()));
+        let exec = RecursiveQueryExec::try_new(
+            "numbers".to_string(),
+            whole.schema(),
+            static_term,
+            recursive_term,
+            false,
+        )?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(3 * whole.get_array_memory_size(), 1.0)
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let batches = collect(Arc::new(exec), context).await?;
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 4096);
         Ok(())
     }
 

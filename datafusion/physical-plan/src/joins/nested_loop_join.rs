@@ -56,6 +56,7 @@ use arrow_schema::DataType;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
     DataFusionError, JoinSide, NullEquality, Result, ScalarValue, SharedResult,
     Statistics, arrow_err, assert_eq_or_internal_err, internal_datafusion_err,
@@ -1193,11 +1194,14 @@ async fn collect_left_input(
     let schema = stream.schema();
     let metrics = join_metrics;
     let mut batches: Vec<RecordBatch> = Vec::new();
+    // The batches can share buffers, for example zero-copy slices of one larger
+    // batch, and each buffer is reserved only once.
+    let mut counter = RecordBatchMemoryCounter::new();
 
     while let Some(batch) = stream.next().await {
         let batch = batch?;
         let build_timer = metrics.build_time.timer();
-        let batch_size = batch.get_array_memory_size();
+        let batch_size = counter.count_batch_with_array_overhead(&batch);
         match reservation.try_grow(batch_size) {
             Ok(()) => {
                 metrics.build_mem_used.add(batch_size);
@@ -5569,6 +5573,28 @@ pub(crate) mod tests {
             .with_runtime(runtime)
             .with_session_config(cfg);
         Ok(Arc::new(task_ctx))
+    }
+
+    /// The left side as 16 slices of one batch, in a pool that holds the batch
+    /// but not 16 times: its buffers are reserved once, and nothing is spilled.
+    #[tokio::test]
+    async fn left_slices_of_one_batch_are_reserved_once() -> Result<()> {
+        let values: Vec<i32> = (0..1024).collect();
+        let whole = build_table_i32(("a1", &values), ("b1", &values), ("c1", &values));
+        let slices = (0..16).map(|i| whole.slice(i * 64, 64)).collect();
+        let left = TestMemoryExec::try_new_exec(&[slices], whole.schema(), None)?;
+        let limit = 3 * whole.get_array_memory_size();
+        let task_ctx = task_ctx_with_memory_limit(limit, 8192)?;
+
+        let filter = Some(prepare_join_filter());
+        let right = build_right_table();
+        let (_, batches, metrics) =
+            join_collect(left, right, &JoinType::Inner, filter, task_ctx).await?;
+        assert_eq!(metrics.spill_count().unwrap_or(0), 0);
+        // All left rows but the one of b1 = 8 meet the one right row of b2 != 10
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 1023);
+        Ok(())
     }
 
     #[tokio::test]
