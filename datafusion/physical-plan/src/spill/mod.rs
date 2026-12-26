@@ -322,8 +322,12 @@ impl SpillReaderStream {
         schema: SchemaRef,
         spill_file: Arc<dyn SpillFile>,
         max_record_batch_memory: Option<usize>,
+        reserved_read_bytes: usize,
     ) -> Result<Self> {
-        let byte_stream = spill_file.read_stream()?;
+        let byte_stream = match reserved_read_bytes {
+            0 => spill_file.read_stream()?,
+            held => spill_file.read_stream_reserved(held)?,
+        };
         // DataFusion controls what it writes so it can trust its own IPC output,
         // matching the behavior of the previous StreamReader-based implementation.
         let decoder = unsafe { StreamDecoder::new().with_skip_validation(true) };
@@ -423,7 +427,9 @@ impl Stream for SpillReaderStream {
                 continue;
             }
 
-            // Finally fetch another chunk
+            // Finally fetch another chunk, the used one let go first: it may be as large
+            // as what the backend fetches at once
+            this.current_buffer = Buffer::default();
             match futures::ready!(this.byte_stream.as_mut().poll_next(cx)) {
                 Some(Ok(chunk)) => {
                     this.current_buffer = Buffer::from(chunk);

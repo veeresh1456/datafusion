@@ -187,7 +187,15 @@ impl InProgressSpillFile {
             return Ok(None);
         }
 
-        Ok(self.in_progress_file.take())
+        Ok(self.finished())
+    }
+
+    /// The finished file, its remote bytes counted.
+    fn finished(&mut self) -> Option<Arc<dyn SpillFile>> {
+        let file = self.in_progress_file.take()?;
+        let remote = usize::try_from(file.remote_size()).unwrap_or(usize::MAX);
+        self.spill_manager.metrics.add_remote_bytes(remote);
+        Some(file)
     }
 
     /// Finalizes an asynchronous spill write, returning the completed file.
@@ -210,7 +218,7 @@ impl InProgressSpillFile {
         }
 
         self.writer.take();
-        Ok(self.in_progress_file.take())
+        Ok(self.finished())
     }
 
     /// Aborts an asynchronous spill write and discards its file.

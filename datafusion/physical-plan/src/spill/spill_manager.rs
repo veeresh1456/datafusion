@@ -30,6 +30,9 @@ pub struct SpillManager {
     schema: SchemaRef,
     /// Number of batches to buffer in memory during disk reads
     batch_read_buffer_capacity: usize,
+    /// Bytes the caller has reserved for what each read fetches, 0 if the reader
+    /// is to reserve them itself, see [`SpillFile::read_stream_reserved`]
+    reserved_read_bytes: usize,
     /// general-purpose compression options
     pub(crate) compression: SpillCompression,
 }
@@ -41,6 +44,7 @@ impl SpillManager {
             metrics,
             schema,
             batch_read_buffer_capacity: 2,
+            reserved_read_bytes: 0,
             compression: SpillCompression::default(),
         }
     }
@@ -50,6 +54,12 @@ impl SpillManager {
         batch_read_buffer_capacity: usize,
     ) -> Self {
         self.batch_read_buffer_capacity = batch_read_buffer_capacity;
+        self
+    }
+
+    /// Reads files whose fetched bytes the caller has reserved, `bytes` for each.
+    pub(crate) fn with_reserved_read_bytes(mut self, bytes: usize) -> Self {
+        self.reserved_read_bytes = bytes;
         self
     }
 
@@ -190,6 +200,7 @@ impl SpillManager {
             Arc::clone(&self.schema),
             spill_file_path,
             max_record_batch_memory,
+            self.reserved_read_bytes,
         )?));
 
         Ok(spawn_buffered(stream, self.batch_read_buffer_capacity))
@@ -205,6 +216,7 @@ impl SpillManager {
             Arc::clone(&self.schema),
             spill_file_path,
             max_record_batch_memory,
+            self.reserved_read_bytes,
         )?)))
     }
 }
