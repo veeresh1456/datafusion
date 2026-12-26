@@ -11,7 +11,6 @@ use std::sync::Arc;
 use datafusion_common::tree_node::Transformed;
 use datafusion_common::{Column, Dependency, Result};
 use datafusion_expr::expr_rewriter::normalize_cols;
-use datafusion_expr::utils::expand_wildcard;
 use datafusion_expr::{Aggregate, Distinct, DistinctOn, Expr, LogicalPlan};
 use datafusion_expr::{ExprFunctionExt, Limit, LogicalPlanBuilder, col, lit};
 
@@ -70,7 +69,9 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
             LogicalPlan::Distinct(Distinct::All(input)) => {
-                let group_expr = expand_wildcard(input.schema(), &input, None)?;
+                // Every column: a wildcard leaves out the second key of a `USING` join.
+                let columns = input.schema().columns();
+                let group_expr = columns.into_iter().map(Expr::Column).collect::<Vec<_>>();
 
                 if group_expr.is_empty() {
                     // Special case: there are no columns to group by, so we can't replace it by a group by
