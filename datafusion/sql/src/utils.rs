@@ -788,6 +788,19 @@ pub(crate) fn rewrite_recursive_unnest_bottom_up(
         {
             inner_projection_exprs.push(transformed_expr.clone());
             Ok(vec![transformed_expr])
+        } else if let Expr::Alias(alias) = &transformed_expr
+            && input.schema().has_column_with_unqualified_name(&alias.name)
+        {
+            // The inner projection keeps that column too, as `t.id` beside
+            // `CAST(t.id AS ..) AS id`: the alias waits for the outer one.
+            let inner_name = format!("{}:item", alias.name);
+            let inner_expr = alias.expr.as_ref().clone().alias(inner_name.clone());
+            inner_projection_exprs.push(inner_expr);
+            let column = Expr::Column(Column::from_name(inner_name));
+            Ok(vec![column.alias_with_metadata(
+                alias.name.clone(),
+                alias.metadata.clone(),
+            )])
         } else {
             // We need to evaluate the expr in the inner projection,
             // outer projection just select its name
